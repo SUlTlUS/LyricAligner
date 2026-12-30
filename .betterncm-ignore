@@ -1,0 +1,10 @@
+.git/
+.github/
+.gitignore
+.betterncm-ignore
+server/
+test-*.cjs
+README.md
+THIRD_PARTY_NOTICES.txt
+version.json
+*.plugin

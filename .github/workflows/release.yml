@@ -1,0 +1,49 @@
+name: Release LyricAligner
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax check & unit tests
+        run: |
+          node --check main.js
+          node --test test-pts.cjs test-zero-delay.cjs
+
+      - name: Package .plugin archive
+        id: pkg
+        run: |
+          VERSION=$(node -p "require('./manifest.json').version")
+          PKG="LyricAligner-${VERSION}.plugin"
+          zip -9 "$PKG" manifest.json main.js LICENSE
+          echo "package=$PKG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          unzip -l "$PKG"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LyricAligner-plugin
+          path: ${{ steps.pkg.outputs.package }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.pkg.outputs.package }}
