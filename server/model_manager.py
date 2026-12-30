@@ -243,13 +243,16 @@ class ModelManager:
 
     def import_stream(self, target: str, filename: str, rfile, content_length: int) -> dict:
         dest_dir = self._resolve_target(target)
-        safe_name = validate_filename(filename, ALLOWED_UPLOAD_EXTS)
+        try:
+            safe_name = validate_filename(filename, ALLOWED_ARCHIVE_EXTS)
+        except ValueError:
+            raise ValueError('仅支持导入原版模型压缩包（.zip / .tar.bz2 / .tar.gz / .tgz），禁止导入其他文件')
         if not 0 < content_length <= MAX_IMPORT_BYTES:
             raise ValueError('文件大小超出允许范围（最大 1.5 GB）')
 
         part_path = dest_dir / f'.import-{os.getpid()}-{int(time.time() * 1000)}.part'
-        is_archive = bool(_match_ext(safe_name, ALLOWED_ARCHIVE_EXTS))
-        final_archive = dest_dir / safe_name if is_archive else None
+        final_archive = dest_dir / safe_name
+        extracted = []
         try:
             remaining = content_length
             with open(part_path, 'wb') as out:
@@ -260,28 +263,31 @@ class ModelManager:
                     out.write(chunk)
                     remaining -= len(chunk)
 
-            if is_archive:
-                os.replace(part_path, final_archive)
-                extracted = _safe_extract_archive(final_archive, dest_dir)
-                try:
-                    final_archive.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return {'ok': True, 'target': target, 'files': extracted, 'extracted': True}
-
-            final_path = dest_dir / safe_name
-            os.replace(part_path, final_path)
-            return {'ok': True, 'target': target, 'files': [safe_name], 'extracted': False}
+            os.replace(part_path, final_archive)
+            extracted = _safe_extract_archive(final_archive, dest_dir)
+            if target == 'hubertfa':
+                lower_set = {f.lower() for f in extracted}
+                if not ('model.onnx' in lower_set and 'vocab.json' in lower_set):
+                    for f in extracted:
+                        try:
+                            (dest_dir / f).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise ValueError('压缩包内缺少 HubertFA 必需文件（model.onnx / vocab.json），请导入官方原版压缩包')
+            try:
+                final_archive.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {'ok': True, 'target': target, 'files': extracted, 'extracted': True}
         except Exception:
             try:
                 part_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            if final_archive is not None:
-                try:
-                    final_archive.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            try:
+                final_archive.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
 
     def start_download(self, target='', preset_id='', url='', filename='') -> dict:

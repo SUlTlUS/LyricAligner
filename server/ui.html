@@ -1039,16 +1039,16 @@ a:hover { text-decoration: underline; }
     </div>
     <div class="modal-body">
       <div class="mm-section">
-        <div class="eng-title">1. 从本地导入模型文件</div>
-        <div class="eng-desc">支持 .onnx / .json / .txt / .yaml / .zip / .tar.bz2 / .tar.gz（压缩包会自动安全解压）</div>
+        <div class="eng-title">1. 从本地导入模型压缩包</div>
+        <div class="eng-desc">仅支持导入原版模型压缩包（.zip / .tar.bz2 / .tar.gz / .tgz），导入后自动安全解压；禁止单独导入其他文件。</div>
         <div class="mm-row">
           <select class="eng-select" id="importTargetSelect">
+            <option value="hubertfa">HubertFA (1218_hfa_model_new_dict/)</option>
             <option value="vocal">人声分离 (models/vocal/)</option>
             <option value="sofa" disabled>SOFA（实验性 · 需 ONNX）</option>
             <option value="sherpa" disabled>Sherpa-ONNX（实验性 · 需装依赖）</option>
-            <option value="hubertfa">HubertFA (1218_hfa_model_new_dict/)</option>
           </select>
-          <input type="file" id="importFileInput" accept=".onnx,.json,.txt,.yaml,.yml,.zip,.tar.bz2,.tar.gz,.tgz" style="flex:1;min-width:180px;font-size:12px;">
+          <input type="file" id="importFileInput" accept=".zip,.tar.bz2,.tar.gz,.tgz" style="flex:1;min-width:180px;font-size:12px;">
           <button class="btn primary xs" id="startImportBtn" type="button">开始导入</button>
           <button class="btn xs" id="openModelDirBtn" type="button">打开目录</button>
         </div>
@@ -2101,7 +2101,13 @@ $('startImportBtn').addEventListener('click', () => {
   const fill = $('uploadProgressFill');
   if (!file) {
     box.classList.add('visible');
-    txt.textContent = '请先选择要导入的模型或压缩包文件';
+    txt.textContent = '请先选择一个原版模型压缩包';
+    fill.style.width = '0%';
+    return;
+  }
+  if (!/\.(zip|tar\.bz2|tar\.gz|tgz)$/i.test(file.name)) {
+    box.classList.add('visible');
+    txt.textContent = '仅支持导入原版模型压缩包（.zip / .tar.bz2 / .tar.gz / .tgz），禁止导入其他文件。';
     fill.style.width = '0%';
     return;
   }

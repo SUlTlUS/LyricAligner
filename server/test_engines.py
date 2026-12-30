@@ -130,15 +130,13 @@ class TestSeparatorAndEngines(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             mm = ModelManager(Path(tmp))
-            # Raw file import & delete
-            raw = b'dummy-onnx-bytes'
-            res = mm.import_stream('vocal', 'test_vocal.onnx', io.BytesIO(raw), len(raw))
-            self.assertTrue(res['ok'])
-            self.assertTrue((Path(tmp) / 'models' / 'vocal' / 'test_vocal.onnx').is_file())
-            mm.delete_file('vocal', 'test_vocal.onnx')
-            self.assertFalse((Path(tmp) / 'models' / 'vocal' / 'test_vocal.onnx').is_file())
+            # Loose non-archive files must be rejected on local import
+            for loose_name in ('test_vocal.onnx', 'vocab.json', 'dict.txt'):
+                raw = b'dummy-bytes'
+                with self.assertRaises(ValueError):
+                    mm.import_stream('vocal', loose_name, io.BytesIO(raw), len(raw))
 
-            # Safe zip extraction (flattened)
+            # Safe zip extraction (flattened) and deletion
             zbuf = io.BytesIO()
             with zipfile.ZipFile(zbuf, 'w') as zf:
                 zf.writestr('nested/model.onnx', b'abc')
@@ -148,6 +146,25 @@ class TestSeparatorAndEngines(unittest.TestCase):
             zres = mm.import_stream('sherpa', 'bundle.zip', io.BytesIO(zbytes), len(zbytes))
             self.assertEqual(sorted(zres['files']), ['model.onnx', 'tokens.txt'])
             self.assertFalse((Path(tmp) / 'models' / 'sherpa' / 'ignore.exe').exists())
+            mm.delete_file('sherpa', 'model.onnx')
+            self.assertFalse((Path(tmp) / 'models' / 'sherpa' / 'model.onnx').exists())
+
+            # HubertFA archive must contain model.onnx and vocab.json
+            hfa_bad = io.BytesIO()
+            with zipfile.ZipFile(hfa_bad, 'w') as zf:
+                zf.writestr('1218_hfa_model_new_dict/model.onnx', b'onnx-only')
+            hfa_bad_bytes = hfa_bad.getvalue()
+            with self.assertRaises(ValueError):
+                mm.import_stream('hubertfa', 'incomplete.zip', io.BytesIO(hfa_bad_bytes), len(hfa_bad_bytes))
+            self.assertFalse((Path(tmp) / '1218_hfa_model_new_dict' / 'model.onnx').exists())
+
+            hfa_ok = io.BytesIO()
+            with zipfile.ZipFile(hfa_ok, 'w') as zf:
+                zf.writestr('1218_hfa_model_new_dict/model.onnx', b'onnx-data')
+                zf.writestr('1218_hfa_model_new_dict/vocab.json', b'{}')
+            hfa_ok_bytes = hfa_ok.getvalue()
+            hres = mm.import_stream('hubertfa', '1218_hfa_model_new_dict.zip', io.BytesIO(hfa_ok_bytes), len(hfa_ok_bytes))
+            self.assertEqual(sorted(hres['files']), ['model.onnx', 'vocab.json'])
 
             # Zip-slip rejection
             bad_zip = Path(tmp) / 'bad.zip'
