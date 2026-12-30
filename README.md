@@ -5,7 +5,7 @@
 ![BetterNCM](https://img.shields.io/badge/BetterNCM-%3E%3D%201.0.0-4c9aff)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-面向新版网易云音乐（3.x）的独立逐字歌词对齐 [BetterNCM](https://github.com/MicroCBer/BetterNCM) 插件。为缺少官方逐字歌词的**在线播放与本地未加密音频**生成逐字时间轴，内置纯前端音素时长预测、AMLL TTML 开源逐字歌词库与可自定义来源优先级，并支持连接可选的本地多引擎歌声强制对齐服务端（HubertFA / 人声分离）。
+面向新版网易云音乐（3.x）的逐字歌词生成 [BetterNCM](https://github.com/MicroCBer/BetterNCM) 插件。为缺少官方逐字歌词的**在线播放与本地未加密音频**生成逐字时间轴，内置纯前端音素时长预测、AMLL TTML 开源逐字歌词库与可自定义来源优先级，并支持连接可选的本地引擎进行更准确的生成。
 
 ## 主要特性
 
@@ -30,7 +30,7 @@
 - **人声分离前置（可选）**：支持 **MDX-Net / Mel-Band-RoFormer ONNX**（不限语种，适合摇滚、电音、重鼓点曲目）。
 - **实验性与计划支持引擎**：**SOFA**（实验性，暂需已导出 ONNX）、**Sherpa-ONNX**（实验性，需另装依赖）、**WhisperX**（计划支持，需另装依赖）。
 - **系统托盘与 Web 控制台**：提供托盘常驻、自定义运行端口（默认 `19764`）、Web 控制台（`http://127.0.0.1:<端口>/`）、一键导入/下载模型并热加载生效。
-- **版本兼容与环境自检**：通过 `version.json` 统一管理插件与服务端版本及 `API v1` 兼容范围，控制台实时显示 Python 环境、依赖状态与已连接插件兼容性。
+- **版本兼容、环境自检与应用内更新**：通过 `version.json` 统一管理插件与服务端版本及 `API v1` 兼容范围，控制台实时显示 Python 环境、依赖状态与已连接插件兼容性；插件设置与服务端控制台均支持一键检查并下载更新。
 
 ### 缓存、过滤与防回跳
 - **四级缓存优先级**：**当前 `v4` 缓存 > 同歌重复句等比复用 > 旧版缓存 > 前端音素预测**。
@@ -57,7 +57,8 @@
 3. 重启网易云音乐即可生效。仅使用纯前端音素预测与 AMLL 歌词库时，无需启动本地服务。
 
 ### 可选：启动本地对齐服务端
-- **绿色免安装版（推荐）**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-win64.zip`，解压后双击运行 `LyricAlignerServer.exe`（重复启动会自动唤起控制台）。
+- **Windows 安装包（推荐）**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-Setup-*.exe`，按向导完成安装（支持应用内一键检查并静默升级）。
+- **绿色免安装版**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-win64.zip`，解压后双击运行 `LyricAlignerServer.exe`（重复启动会自动唤起控制台）。
 - **源码运行**：安装 Python `>= 3.10, < 3.13`，执行 `pip install -r server/requirements.txt`（如需日文汉字读音拆分，可另装 `sudachipy` 与 `sudachidict-core`），然后运行 `server/start.ps1`。
 - 首次启动且未安装模型时，会自动打开 Web 控制台，点击 **「导入 / 下载模型」** 获取 HubertFA 或人声分离模型即可热加载生效。
 

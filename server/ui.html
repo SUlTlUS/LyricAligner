@@ -809,6 +809,7 @@ a:hover { text-decoration: underline; }
       </div>
     </div>
     <div class="header-actions">
+      <button class="btn" id="updateBtn" type="button">检查更新</button>
       <button class="btn" id="copyBtn" type="button">复制服务地址</button>
       <button class="btn" id="refreshBtn" type="button">立即刷新</button>
     </div>
@@ -818,7 +819,7 @@ a:hover { text-decoration: underline; }
     <div class="panel">
       <h2 class="section-title" style="margin-bottom:10px;">开箱使用</h2>
       <ol class="steps">
-        <li><b>启动服务</b>：双击 <code>LyricAlignerServer.exe</code>（绿色包）或按 <code>server/requirements.txt</code> 安装 Python <b>3.10–3.12</b> 依赖后运行 <code>server/start.ps1</code>；首次未安装模型时会自动打开本控制台，点击下方「导入 / 下载模型」即可获取 HubertFA / 人声分离模型并热加载生效。服务运行于 <b id="quickStartAddr">127.0.0.1:19764</b>（重复启动自动唤起本页，支持自定义端口与托盘开机自启；在线播放无需 FFmpeg，本地文件对齐需安装 FFmpeg）。</li>
+        <li><b>启动服务</b>：安装 <code>LyricAlignerServer-Setup-*.exe</code>（安装包，支持应用内一键更新）或解压运行 <code>LyricAlignerServer.exe</code>（绿色包），也可按 <code>server/requirements.txt</code> 安装 Python <b>3.10–3.12</b> 依赖后运行 <code>server/start.ps1</code>；首次未安装模型时会自动打开本控制台，点击下方「导入 / 下载模型」即可获取 HubertFA / 人声分离模型并热加载生效。服务运行于 <b id="quickStartAddr">127.0.0.1:19764</b>（重复启动自动唤起本页，支持自定义端口与托盘开机自启；在线播放无需 FFmpeg，本地文件对齐需安装 FFmpeg）。</li>
         <li><b>安装插件</b>：在 BetterNCM 安装 <b>LyricAligner</b>（留空密钥自动认证并校验版本兼容）；支持桥接歌词插件直接联动，或在插件设置开启「拦截网易云底层歌词 API（通用模式）」兼容原生歌词页与其他插件（内置 <b>AMLL TTML DB</b> 支持，按 官方 YRC &gt; AMLL &gt; LyricAligner 优先，不重复推理）。</li>
         <li><b>播放体验</b>：遇到缺少逐字歌词的歌曲，先用纯前端音素预测零延迟显示 <code>LyricAligner(音素)</code>（离线可用），服务端在线时自动完成真实音频对齐与按歌曲分组缓存并切换为 <code>LyricAligner(模型)</code>。</li>
       </ol>
@@ -984,6 +985,36 @@ a:hover { text-decoration: underline; }
       </table>
     </div>
   </section>
+</div>
+
+<div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+  <div class="modal-dialog" style="width:min(560px,100%);">
+    <div class="modal-head">
+      <h2 class="modal-title" id="updateModalTitle">软件更新</h2>
+      <button class="btn xs" id="closeUpdateModalBtn" type="button">关闭</button>
+    </div>
+    <div class="modal-body" style="gap:12px;">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;">
+        <span class="badge" id="updCurVer">当前：v—</span>
+        <span class="badge" id="updLatestVer">最新：—</span>
+        <span class="badge" id="updMode">模式：—</span>
+        <span id="updPublished" style="font-size:12px;color:var(--muted);"></span>
+      </div>
+      <div id="updStatusText" style="font-size:13px;color:var(--muted);line-height:1.5;">正在检查最新版本…</div>
+      <pre id="updNotes" style="display:none;margin:0;padding:10px 12px;border-radius:10px;background:var(--card);border:1px solid var(--border);font-family:inherit;font-size:12.5px;line-height:1.6;white-space:pre-wrap;max-height:220px;overflow-y:auto;"></pre>
+      <div id="updProgressWrap" style="display:none;flex-direction:column;gap:6px;">
+        <div style="height:8px;border-radius:999px;background:var(--card);border:1px solid var(--border);overflow:hidden;">
+          <div id="updProgressFill" style="height:100%;width:0%;background:var(--select);transition:width 0.18s ease;"></div>
+        </div>
+        <div id="updProgressText" style="font-size:12px;color:var(--muted);"></div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;">
+        <button class="btn" id="updRecheckBtn" type="button">重新检查</button>
+        <a class="btn" id="updReleaseLink" href="https://github.com/SUlTlUS/LyricAligner/releases" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center;">前往 Release 页面</a>
+        <button class="btn" id="updApplyBtn" type="button" style="display:none;border-color:var(--select);background:var(--select-soft);color:var(--select);font-weight:700;">一键下载并安装更新</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div class="modal-backdrop" id="modelGuideModal" role="dialog" aria-modal="true" aria-labelledby="modelGuideTitle">
@@ -2120,6 +2151,180 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if ($('modelGuideModal').classList.contains('open')) closeModelGuide();
     if ($('modelManageModal').classList.contains('open')) closeModelManage();
+    if ($('updateModal').classList.contains('open')) closeUpdateModal();
+  }
+});
+
+let latestUpdateInfo = null;
+let updatePollTimer = null;
+
+function formatModeLabel(mode) {
+  if (mode === 'installer') return '安装包版';
+  if (mode === 'portable') return '绿色便携版';
+  return '源码运行';
+}
+
+function renderUpdateModal(info) {
+  latestUpdateInfo = info || null;
+  const curVer = (info && info.currentVersion) ? info.currentVersion : '';
+  $('updCurVer').textContent = curVer ? `当前：v${curVer}` : '当前：v—';
+  $('updMode').textContent = `模式：${formatModeLabel(info && info.installMode)}`;
+  const relLink = $('updReleaseLink');
+  relLink.href = (info && info.releaseUrl) || 'https://github.com/SUlTlUS/LyricAligner/releases';
+
+  const latestBadge = $('updLatestVer');
+  const statusEl = $('updStatusText');
+  const notesEl = $('updNotes');
+  const applyBtn = $('updApplyBtn');
+  const pubEl = $('updPublished');
+  const topBtn = $('updateBtn');
+
+  if (!info) {
+    latestBadge.textContent = '最新：—';
+    statusEl.textContent = '正在检查最新版本…';
+    notesEl.style.display = 'none';
+    applyBtn.style.display = 'none';
+    pubEl.textContent = '';
+    return;
+  }
+  if (!info.ok) {
+    latestBadge.textContent = '最新：检测失败';
+    statusEl.textContent = `检查更新失败：${info.error || '网络异常'}，可点击「前往 Release 页面」手动查看。`;
+    notesEl.style.display = 'none';
+    applyBtn.style.display = 'none';
+    pubEl.textContent = '';
+    return;
+  }
+
+  latestBadge.textContent = info.latestVersion ? `最新：v${info.latestVersion}` : '最新：—';
+  pubEl.textContent = info.publishedAt ? `发布于 ${String(info.publishedAt).slice(0, 10)}` : '';
+  if (info.notes) {
+    notesEl.textContent = info.notes;
+    notesEl.style.display = 'block';
+  } else {
+    notesEl.style.display = 'none';
+  }
+
+  if (info.hasUpdate) {
+    topBtn.textContent = `发现新版本 v${info.latestVersion}`;
+    topBtn.style.borderColor = 'var(--select)';
+    topBtn.style.color = 'var(--select)';
+    if (info.canAutoUpdate) {
+      statusEl.textContent = info.installMode === 'installer'
+        ? `发现新版本 v${info.latestVersion}，点击下方按钮即可自动下载并静默覆盖升级。`
+        : `发现新版本 v${info.latestVersion}，点击下方按钮将下载安装包并启动安装向导。`;
+      applyBtn.textContent = info.installMode === 'installer' ? '一键下载并安装更新' : '下载并运行安装程序';
+      applyBtn.style.display = 'inline-flex';
+      applyBtn.disabled = false;
+    } else if (info.installMode === 'source') {
+      statusEl.textContent = `发现新版本 v${info.latestVersion}。当前为源码运行模式，请使用 git pull 更新或前往 Release 下载安装包。`;
+      applyBtn.style.display = 'none';
+    } else {
+      statusEl.textContent = `发现新版本 v${info.latestVersion}，当前版本未包含安装包，请前往 Release 页面手动下载。`;
+      applyBtn.style.display = 'none';
+    }
+  } else {
+    topBtn.textContent = '检查更新';
+    topBtn.style.borderColor = '';
+    topBtn.style.color = '';
+    statusEl.textContent = `当前已是最新版本（v${info.currentVersion}）。`;
+    applyBtn.style.display = 'none';
+  }
+}
+
+async function checkUpdate(force = false, silent = false) {
+  if (!silent) {
+    $('updStatusText').textContent = '正在检查最新版本…';
+    $('updRecheckBtn').disabled = true;
+  }
+  try {
+    const res = await fetch(`/api/update/check${force ? '?force=1' : ''}`);
+    const data = await res.json();
+    if (silent && data && data.ok && data.hasUpdate) {
+      latestUpdateInfo = data;
+      const topBtn = $('updateBtn');
+      topBtn.textContent = `发现新版本 v${data.latestVersion}`;
+      topBtn.style.borderColor = 'var(--select)';
+      topBtn.style.color = 'var(--select)';
+    } else if (!silent) {
+      renderUpdateModal(data);
+    }
+  } catch (err) {
+    if (!silent) {
+      renderUpdateModal({ ok: false, error: err && err.message ? err.message : '网络异常', currentVersion: latestUpdateInfo ? latestUpdateInfo.currentVersion : '' });
+    }
+  } finally {
+    if (!silent) $('updRecheckBtn').disabled = false;
+  }
+}
+
+function stopUpdatePoll() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function pollUpdateStatus() {
+  stopUpdatePoll();
+  updatePollTimer = setInterval(async () => {
+    try {
+      const res = await fetch('/api/update/status');
+      const data = await res.json();
+      const u = (data && data.update) || {};
+      const wrap = $('updProgressWrap');
+      wrap.style.display = 'flex';
+      $('updProgressFill').style.width = `${Math.max(0, Math.min(100, Number(u.percent) || 0))}%`;
+      const dlMb = ((Number(u.downloaded) || 0) / 1048576).toFixed(1);
+      const totMb = ((Number(u.total) || 0) / 1048576).toFixed(1);
+      $('updProgressText').textContent = u.total > 0 ? `${u.message || ''} (${dlMb} / ${totMb} MB · ${u.percent || 0}%)` : (u.message || '');
+      if (u.state === 'installing') {
+        stopUpdatePoll();
+        $('updApplyBtn').disabled = true;
+        $('updStatusText').textContent = '安装包已启动，服务正在退出并完成升级，稍后可刷新本页面。';
+      } else if (u.state === 'error') {
+        stopUpdatePoll();
+        $('updApplyBtn').disabled = false;
+        $('updStatusText').textContent = u.message || '更新失败';
+      }
+    } catch (_) {
+      stopUpdatePoll();
+      $('updStatusText').textContent = '服务正在重启升级，请稍候刷新页面…';
+    }
+  }, 500);
+}
+
+function openUpdateModal() {
+  $('updateModal').classList.add('open');
+  checkUpdate(!latestUpdateInfo, false);
+}
+
+function closeUpdateModal() {
+  $('updateModal').classList.remove('open');
+}
+
+$('updateBtn').addEventListener('click', openUpdateModal);
+$('closeUpdateModalBtn').addEventListener('click', closeUpdateModal);
+$('updateModal').addEventListener('click', (e) => { if (e.target === $('updateModal')) closeUpdateModal(); });
+$('updRecheckBtn').addEventListener('click', () => checkUpdate(true, false));
+$('updApplyBtn').addEventListener('click', async () => {
+  const btn = $('updApplyBtn');
+  btn.disabled = true;
+  $('updProgressWrap').style.display = 'flex';
+  $('updProgressFill').style.width = '0%';
+  $('updProgressText').textContent = '正在请求下载更新…';
+  try {
+    const res = await fetch('/api/update/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      btn.disabled = false;
+      $('updProgressText').textContent = data.error || `启动更新失败（HTTP ${res.status}）`;
+      return;
+    }
+    pollUpdateStatus();
+  } catch (err) {
+    btn.disabled = false;
+    $('updProgressText').textContent = `启动更新失败：${err && err.message ? err.message : '网络异常'}`;
   }
 });
 
@@ -2129,6 +2334,7 @@ document.addEventListener('visibilitychange', () => {
 
 updateFollowBtn();
 fetchStatus();
+setTimeout(() => checkUpdate(false, true), 1500);
 setInterval(() => { if (polling && !document.hidden) fetchStatus(); }, 2000);
 setInterval(updateUptimeTick, 1000);
 </script>

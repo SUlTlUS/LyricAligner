@@ -261,6 +261,51 @@ class TestSeparatorAndEngines(unittest.TestCase):
             unused_port = s.getsockname()[1]
         self.assertFalse(srv._is_existing_server_running(unused_port))
 
+    def test_parse_release_info(self):
+        import server as srv
+        sample = {
+            'tag_name': 'v0.3.1',
+            'html_url': 'https://github.com/SUlTlUS/LyricAligner/releases/tag/v0.3.1',
+            'body': '## v0.3.1\n- fix',
+            'published_at': '2026-12-30T10:00:00Z',
+            'assets': [
+                {
+                    'name': 'LyricAligner-0.3.1.plugin',
+                    'browser_download_url': 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAligner-0.3.1.plugin',
+                    'size': 73000,
+                },
+                {
+                    'name': 'LyricAlignerServer-Setup-0.3.1.exe',
+                    'browser_download_url': 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-Setup-0.3.1.exe',
+                    'size': 45000000,
+                },
+                {
+                    'name': 'LyricAlignerServer-win64.zip',
+                    'browser_download_url': 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-win64.zip',
+                    'size': 48000000,
+                },
+            ],
+        }
+        info = srv._parse_release_info(sample, current_version='0.3.0', install_mode='installer')
+        self.assertTrue(info['ok'])
+        self.assertTrue(info['hasUpdate'])
+        self.assertTrue(info['canAutoUpdate'])
+        self.assertEqual(info['latestVersion'], '0.3.1')
+        self.assertEqual(info['installerAsset']['name'], 'LyricAlignerServer-Setup-0.3.1.exe')
+        self.assertEqual(info['zipAsset']['name'], 'LyricAlignerServer-win64.zip')
+        self.assertEqual(info['pluginAsset']['name'], 'LyricAligner-0.3.1.plugin')
+
+        same = srv._parse_release_info(sample, current_version='0.3.1', install_mode='installer')
+        self.assertFalse(same['hasUpdate'])
+
+        src_mode = srv._parse_release_info(sample, current_version='0.3.0', install_mode='source')
+        self.assertTrue(src_mode['hasUpdate'])
+        self.assertFalse(src_mode['canAutoUpdate'])
+
+        self.assertTrue(srv._is_allowed_update_url(info['installerAsset']['url']))
+        self.assertFalse(srv._is_allowed_update_url('http://github.com/foo.exe'))
+        self.assertFalse(srv._is_allowed_update_url('https://evil.example/foo.exe'))
+
 
 if __name__ == '__main__':
     unittest.main()

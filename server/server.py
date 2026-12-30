@@ -8,6 +8,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
@@ -151,6 +152,248 @@ def _trigger_restart(target_port):
                 pass
 
     threading.Thread(target=_do, daemon=True).start()
+
+
+UPDATE_REPO = 'SUlTlUS/LyricAligner'
+UPDATE_API_URL = f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest'
+_UPDATE_ALLOWED_HOSTS = {
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'releases.githubusercontent.com',
+}
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_CACHE = {'checkedAt': 0.0, 'result': None}
+_UPDATE_STATE = {
+    'state': 'idle',
+    'downloaded': 0,
+    'total': 0,
+    'percent': 0,
+    'message': '',
+    'targetVersion': '',
+}
+
+
+def _detect_install_mode():
+    if IS_FROZEN and (APP_DIR / 'unins000.exe').is_file():
+        return 'installer'
+    if IS_FROZEN:
+        return 'portable'
+    return 'source'
+
+
+def _is_allowed_update_url(url):
+    try:
+        parsed = urlparse(str(url or '').strip())
+        return parsed.scheme.lower() == 'https' and (parsed.hostname or '').lower() in _UPDATE_ALLOWED_HOSTS
+    except Exception:
+        return False
+
+
+def _parse_release_info(release_data, current_version=None, install_mode=None):
+    cur = str(current_version if current_version is not None else SERVER_VERSION).strip()
+    mode = str(install_mode if install_mode is not None else _detect_install_mode()).strip()
+    if not isinstance(release_data, dict):
+        return {
+            'ok': False,
+            'error': '无效的发布信息',
+            'currentVersion': cur,
+            'installMode': mode,
+        }
+    tag = str(release_data.get('tag_name') or '').strip()
+    latest = tag.lstrip('vV').strip()
+    release_url = str(release_data.get('html_url') or f'https://github.com/{UPDATE_REPO}/releases').strip()
+    notes = str(release_data.get('body') or '').strip()
+    published_at = str(release_data.get('published_at') or '').strip()
+
+    installer_asset = None
+    zip_asset = None
+    plugin_asset = None
+    for item in (release_data.get('assets') or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip()
+        url = str(item.get('browser_download_url') or '').strip()
+        size = int(item.get('size') or 0) if str(item.get('size') or '').isdigit() else 0
+        if not name or not url:
+            continue
+        low = name.lower()
+        info = {'name': name, 'url': url, 'size': size}
+        if low.endswith('.exe') and ('setup' in low or 'installer' in low):
+            if installer_asset is None or low.startswith('lyricalignerserver-setup-'):
+                installer_asset = info
+        elif low == 'lyricalignerserver-win64.zip':
+            zip_asset = info
+        elif low.endswith('.plugin'):
+            if plugin_asset is None or low.startswith('lyricaligner-'):
+                plugin_asset = info
+
+    has_update = bool(
+        latest and _parse_semver(latest) is not None and _parse_semver(cur) is not None
+        and _compare_semver(latest, cur) > 0
+    )
+    can_auto = (mode in ('installer', 'portable')) and bool(installer_asset and installer_asset.get('url'))
+    return {
+        'ok': True,
+        'currentVersion': cur,
+        'latestVersion': latest,
+        'hasUpdate': has_update,
+        'installMode': mode,
+        'canAutoUpdate': can_auto,
+        'releaseUrl': release_url,
+        'notes': notes,
+        'publishedAt': published_at,
+        'installerAsset': installer_asset,
+        'zipAsset': zip_asset,
+        'pluginAsset': plugin_asset,
+    }
+
+
+def _check_for_update(force=False):
+    now = time.time()
+    with _UPDATE_LOCK:
+        cached = _UPDATE_CACHE.get('result')
+        if not force and cached and (now - _UPDATE_CACHE.get('checkedAt', 0.0) < 600.0):
+            return cached
+    req = urllib.request.Request(
+        UPDATE_API_URL,
+        headers={
+            'User-Agent': f'LyricAlignerServer/{SERVER_VERSION}',
+            'Accept': 'application/vnd.github+json',
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        data = json.loads(raw.decode('utf-8'))
+        result = _parse_release_info(data, SERVER_VERSION, _detect_install_mode())
+        result['checkedAt'] = now
+        if result.get('ok'):
+            with _UPDATE_LOCK:
+                _UPDATE_CACHE['checkedAt'] = now
+                _UPDATE_CACHE['result'] = result
+        return result
+    except Exception as exc:
+        return {
+            'ok': False,
+            'error': str(exc)[:180],
+            'currentVersion': SERVER_VERSION,
+            'installMode': _detect_install_mode(),
+            'releaseUrl': f'https://github.com/{UPDATE_REPO}/releases',
+        }
+
+
+def _get_update_status():
+    with _UPDATE_LOCK:
+        return {
+            'update': dict(_UPDATE_STATE),
+            'latest': dict(_UPDATE_CACHE['result']) if isinstance(_UPDATE_CACHE.get('result'), dict) else None,
+        }
+
+
+def _start_self_update():
+    if not IS_FROZEN:
+        return 400, {'ok': False, 'error': '源码运行模式不支持一键覆盖更新，请使用 git pull 或下载安装包'}
+    latest = _check_for_update(force=False)
+    if not latest.get('ok'):
+        return 422, {'ok': False, 'error': latest.get('error') or '无法获取最新版本信息'}
+    asset = latest.get('installerAsset')
+    if not asset or not asset.get('url'):
+        return 422, {'ok': False, 'error': '最新发布未包含 Windows 安装包，请前往 Release 页面手动下载'}
+    url = str(asset['url'])
+    if not _is_allowed_update_url(url):
+        return 422, {'ok': False, 'error': '更新下载地址不受信任'}
+    target_ver = _sanitize_meta_str(latest.get('latestVersion') or '', 32) or 'latest'
+    mode = _detect_install_mode()
+
+    with _UPDATE_LOCK:
+        if _UPDATE_STATE.get('state') in ('downloading', 'installing'):
+            return 409, {'ok': False, 'error': '更新任务正在进行中', 'update': dict(_UPDATE_STATE)}
+        _UPDATE_STATE.update({
+            'state': 'downloading',
+            'downloaded': 0,
+            'total': int(asset.get('size') or 0),
+            'percent': 0,
+            'message': f'正在下载 v{target_ver} 安装包…',
+            'targetVersion': target_ver,
+        })
+        snapshot = dict(_UPDATE_STATE)
+
+    def _worker():
+        safe_ver = re.sub(r'[^0-9A-Za-z._-]', '', target_ver) or 'latest'
+        setup_path = Path(tempfile.gettempdir()) / f'LyricAlignerServer-Setup-{safe_ver}.exe'
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={'User-Agent': f'LyricAlignerServer/{SERVER_VERSION}'},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                if not _is_allowed_update_url(resp.geturl()):
+                    raise ValueError('下载重定向目标不受信任')
+                total = int(resp.headers.get('Content-Length') or asset.get('size') or 0)
+                downloaded = 0
+                with open(setup_path, 'wb') as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        pct = int(min(100, round(downloaded * 100 / total))) if total > 0 else 0
+                        with _UPDATE_LOCK:
+                            _UPDATE_STATE.update({
+                                'downloaded': downloaded,
+                                'total': total,
+                                'percent': pct,
+                            })
+            if not setup_path.is_file() or setup_path.stat().st_size < 2:
+                raise ValueError('下载文件为空或损坏')
+            with open(setup_path, 'rb') as fh:
+                magic = fh.read(2)
+            if magic != b'MZ':
+                raise ValueError('下载文件不是有效的 Windows 安装程序')
+
+            args = [str(setup_path), '/SP-', '/SILENT', '/CLOSEAPPLICATIONS'] if mode == 'installer' else [str(setup_path), '/CLOSEAPPLICATIONS']
+            flags = 0
+            if sys.platform == 'win32':
+                flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
+            subprocess.Popen(args, cwd=str(setup_path.parent), creationflags=flags, close_fds=True)
+
+            with _UPDATE_LOCK:
+                _UPDATE_STATE.update({
+                    'state': 'installing',
+                    'percent': 100,
+                    'message': '已启动安装程序，正在退出当前服务以完成升级…',
+                })
+            time.sleep(0.6)
+            if _ACTIVE_TRAY_HWND and sys.platform == 'win32':
+                try:
+                    import ctypes
+                    ctypes.windll.user32.PostMessageW(_ACTIVE_TRAY_HWND, 0x0010, 0, 0)
+                    return
+                except Exception:
+                    pass
+            if _ACTIVE_SERVER is not None:
+                try:
+                    _ACTIVE_SERVER.shutdown()
+                except Exception:
+                    pass
+        except Exception as exc:
+            try:
+                if setup_path.is_file():
+                    setup_path.unlink()
+            except Exception:
+                pass
+            with _UPDATE_LOCK:
+                _UPDATE_STATE.update({
+                    'state': 'error',
+                    'message': f'更新失败：{str(exc)[:160]}',
+                })
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return 200, {'ok': True, 'update': snapshot}
+
+
 SONG_CACHE_PATH = ROOT / 'song_cache.json'
 MAX_SONG_CACHES = 200
 STARTED_AT = time.time()
@@ -792,6 +1035,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, engine_manager.status())
         if path == '/api/models':
             return self.reply(200, model_manager.list_state())
+        if path == '/api/update/check':
+            qs = parse_qs(parsed.query)
+            force = str((qs.get('force') or [''])[0]).strip() in ('1', 'true', 'yes')
+            return self.reply(200, _check_for_update(force=force))
+        if path == '/api/update/status':
+            return self.reply(200, _get_update_status())
         if path == '/api/latest-predict':
             with _STATS_LOCK:
                 snapshot = {
@@ -899,6 +1148,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {'error': '文件不存在'})
             except Exception as error:
                 return self.reply(422, {'error': str(error)[:160]})
+
+        if post_path == '/api/update/apply':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            code, payload = _start_self_update()
+            return self.reply(code, payload)
 
         if post_path == '/api/restart':
             if not self._is_same_origin_ui():

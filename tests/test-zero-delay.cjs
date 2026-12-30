@@ -1237,3 +1237,42 @@ test('first-use welcome modal shows once, persists welcome-seen, and supports re
 	assert.equal(api.showWelcomeModal(false), false, 'must not reappear after dismissal');
 	assert.equal(api.showWelcomeModal(true), true, 'force reopen from settings must work');
 });
+
+test('parseReleasePayload detects newer version and extracts plugin and installer assets', () => {
+	const h = createHarness();
+	const sample = {
+		tag_name: 'v0.3.1',
+		html_url: 'https://github.com/SUlTlUS/LyricAligner/releases/tag/v0.3.1',
+		body: '## v0.3.1\n- [修复] 修复更新提示',
+		published_at: '2026-12-30T10:00:00Z',
+		assets: [
+			{
+				name: 'LyricAligner-0.3.1.plugin',
+				browser_download_url: 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAligner-0.3.1.plugin',
+				size: 73500,
+			},
+			{
+				name: 'LyricAlignerServer-Setup-0.3.1.exe',
+				browser_download_url: 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-Setup-0.3.1.exe',
+				size: 45000000,
+			},
+		],
+	};
+
+	const newer = h.api.parseReleasePayload(sample, '0.3.0');
+	assert.equal(newer.ok, true);
+	assert.equal(newer.hasUpdate, true);
+	assert.equal(newer.latestVersion, '0.3.1');
+	assert.equal(newer.pluginAsset.name, 'LyricAligner-0.3.1.plugin');
+	assert.equal(newer.installerAsset.name, 'LyricAlignerServer-Setup-0.3.1.exe');
+
+	const same = h.api.parseReleasePayload(sample, '0.3.1');
+	assert.equal(same.hasUpdate, false);
+
+	const older = h.api.parseReleasePayload(sample, '0.4.0');
+	assert.equal(older.hasUpdate, false);
+
+	const invalid = h.api.parseReleasePayload(null, '0.3.0');
+	assert.equal(invalid.ok, false);
+	assert.equal(invalid.hasUpdate, false);
+});

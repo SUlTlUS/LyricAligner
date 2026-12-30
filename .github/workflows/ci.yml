@@ -67,16 +67,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller
 
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and -not (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Run server unit tests
         run: python server/test_engines.py
 
-      - name: Build LyricAlignerServer-win64.zip
+      - name: Build LyricAlignerServer-win64.zip & Setup installer
         shell: pwsh
-        run: ./server/build_exe.ps1
+        run: ./server/build_exe.ps1 -RequireInstaller
 
-      - name: Upload server artifact
+      - name: Upload server artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LyricAlignerServer-win64
-          path: server/dist/LyricAlignerServer-win64.zip
+          path: |
+            server/dist/LyricAlignerServer-win64.zip
+            server/dist/LyricAlignerServer-Setup-*.exe
           retention-days: 7

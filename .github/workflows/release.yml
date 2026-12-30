@@ -36,6 +36,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       asset_name: ${{ steps.meta.outputs.asset_name }}
+      installer_name: ${{ steps.meta.outputs.installer_name }}
       has_notes: ${{ steps.meta.outputs.has_notes }}
       target_sha: ${{ steps.sync.outputs.target_sha || github.sha }}
     steps:
@@ -125,6 +126,7 @@ jobs:
             fs.appendFileSync(out, `version=${version}\n`);
             fs.appendFileSync(out, `tag=v${version}\n`);
             fs.appendFileSync(out, `asset_name=${name}-${version}.plugin\n`);
+            fs.appendFileSync(out, `installer_name=LyricAlignerServer-Setup-${version}.exe\n`);
             fs.appendFileSync(out, `has_notes=${hasNotes}\n`);
           '
 
@@ -189,18 +191,29 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller
 
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and -not (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Run server unit tests
         run: python server/test_engines.py
 
-      - name: Build LyricAlignerServer-win64.zip
+      - name: Build LyricAlignerServer-win64.zip & Setup installer
         shell: pwsh
-        run: ./server/build_exe.ps1
+        run: ./server/build_exe.ps1 -RequireInstaller
 
-      - name: Upload server artifact
+      - name: Upload server artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LyricAlignerServer-win64
-          path: server/dist/LyricAlignerServer-win64.zip
+          path: |
+            server/dist/LyricAlignerServer-win64.zip
+            server/dist/LyricAlignerServer-Setup-*.exe
 
   publish-release:
     needs: [build-plugin, build-server]
@@ -228,12 +241,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build-plugin.outputs.tag }}
           ASSET_NAME: ${{ needs.build-plugin.outputs.asset_name }}
+          INSTALLER_NAME: ${{ needs.build-plugin.outputs.installer_name }}
           HAS_NOTES: ${{ needs.build-plugin.outputs.has_notes }}
           TARGET_SHA: ${{ needs.build-plugin.outputs.target_sha }}
           PRERELEASE: ${{ inputs.prerelease || false }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSET_NAME" LyricAlignerServer-win64.zip --clobber
+            gh release upload "$TAG" "$ASSET_NAME" "$INSTALLER_NAME" LyricAlignerServer-win64.zip --clobber
             if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
               gh release edit "$TAG" --notes-file RELEASE_NOTES.md
             fi
@@ -247,5 +261,5 @@ jobs:
             if [ "$PRERELEASE" = "true" ]; then
               ARGS+=(--prerelease)
             fi
-            gh release create "$TAG" "$ASSET_NAME" LyricAlignerServer-win64.zip "${ARGS[@]}"
+            gh release create "$TAG" "$ASSET_NAME" "$INSTALLER_NAME" LyricAlignerServer-win64.zip "${ARGS[@]}"
           fi
