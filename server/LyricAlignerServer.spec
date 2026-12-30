@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 import importlib.util
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 datas = [
     ('ui.html', '.'),
@@ -22,11 +22,16 @@ hiddenimports = [
     'pypinyin',
 ]
 
+binaries = []
 if importlib.util.find_spec('sudachipy') is not None:
     hiddenimports += collect_submodules('sudachipy')
     datas += collect_data_files('sudachipy')
 if importlib.util.find_spec('sudachidict_core') is not None:
     datas += collect_data_files('sudachidict_core')
+if importlib.util.find_spec('velopack') is not None:
+    hiddenimports += collect_submodules('velopack')
+    datas += collect_data_files('velopack')
+    binaries += collect_dynamic_libs('velopack')
 
 excludes = [
     'matplotlib',
@@ -39,7 +44,7 @@ excludes = [
 a = Analysis(
     ['server.py'],
     pathex=['.'],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

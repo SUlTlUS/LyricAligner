@@ -1,5 +1,6 @@
 """Loopback only. Run with the adjacent HubertFA Python environment."""
 import argparse
+import importlib
 import importlib.metadata as importlib_metadata
 import json
 import os
@@ -27,10 +28,16 @@ if str(RESOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(RESOURCE_DIR))
 
 
+def _is_velopack_install():
+    return bool(IS_FROZEN and APP_DIR.name.lower() == 'current' and (APP_DIR.parent / 'Update.exe').is_file())
+
+
 def _resolve_data_dir():
     env_dir = os.environ.get('LYRIC_ALIGNER_DATA_DIR', '').strip()
     if env_dir:
         d = Path(env_dir).expanduser()
+    elif _is_velopack_install():
+        d = APP_DIR.parent / 'data'
     elif IS_FROZEN:
         d = APP_DIR / 'data'
     else:
@@ -158,6 +165,7 @@ UPDATE_REPO = 'SUlTlUS/LyricAligner'
 UPDATE_API_URL = f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest'
 UPDATE_WEB_LATEST_URL = f'https://github.com/{UPDATE_REPO}/releases/latest'
 UPDATE_RAW_BASE_URL = f'https://raw.githubusercontent.com/{UPDATE_REPO}'
+VELOPACK_FEED_URL = f'https://github.com/{UPDATE_REPO}/releases/latest/download'
 _UPDATE_ALLOWED_HOSTS = {
     'github.com',
     'objects.githubusercontent.com',
@@ -177,6 +185,8 @@ _UPDATE_STATE = {
 
 
 def _detect_install_mode():
+    if _is_velopack_install():
+        return 'velopack'
     if IS_FROZEN and (APP_DIR / 'unins000.exe').is_file():
         return 'installer'
     if IS_FROZEN:
@@ -222,10 +232,11 @@ def _parse_release_info(release_data, current_version=None, install_mode=None):
         low = name.lower()
         info = {'name': name, 'url': url, 'size': size}
         if low.endswith('.exe') and ('setup' in low or 'installer' in low):
-            if installer_asset is None or low.startswith('lyricalignerserver-setup-'):
+            if installer_asset is None or low.startswith('lyricalignerserver-win-setup') or low.startswith('lyricalignerserver-setup-'):
                 installer_asset = info
-        elif low == 'lyricalignerserver-win64.zip':
-            zip_asset = info
+        elif low in ('lyricalignerserver-win-portable.zip', 'lyricalignerserver-win64.zip'):
+            if zip_asset is None or low == 'lyricalignerserver-win-portable.zip':
+                zip_asset = info
         elif low.endswith('.plugin'):
             if plugin_asset is None or low.startswith('lyricaligner-'):
                 plugin_asset = info
@@ -234,7 +245,7 @@ def _parse_release_info(release_data, current_version=None, install_mode=None):
         latest and _parse_semver(latest) is not None and _parse_semver(cur) is not None
         and _compare_semver(latest, cur) > 0
     )
-    can_auto = (mode in ('installer', 'portable')) and bool(installer_asset and installer_asset.get('url'))
+    can_auto = (mode == 'velopack') or ((mode in ('installer', 'portable')) and bool(installer_asset and installer_asset.get('url')))
     return {
         'ok': True,
         'currentVersion': cur,
@@ -410,6 +421,80 @@ def _get_update_status():
 def _start_self_update():
     if not IS_FROZEN:
         return 400, {'ok': False, 'error': '源码运行模式不支持一键覆盖更新，请使用 git pull 或下载安装包'}
+    mode = _detect_install_mode()
+    if mode == 'velopack':
+        with _UPDATE_LOCK:
+            if _UPDATE_STATE.get('state') in ('downloading', 'installing'):
+                return 409, {'ok': False, 'error': '更新任务正在进行中', 'update': dict(_UPDATE_STATE)}
+            _UPDATE_STATE.update({
+                'state': 'downloading',
+                'downloaded': 0,
+                'total': 0,
+                'percent': 0,
+                'message': '正在检查并准备增量更新…',
+                'targetVersion': '',
+            })
+            snapshot = dict(_UPDATE_STATE)
+
+        def _vp_worker():
+            try:
+                import velopack as _vp
+                mgr = _vp.UpdateManager(VELOPACK_FEED_URL)
+                upd_info = mgr.check_for_updates()
+                if upd_info is None:
+                    with _UPDATE_LOCK:
+                        _UPDATE_STATE.update({
+                            'state': 'idle',
+                            'percent': 100,
+                            'message': '当前已是最新版本',
+                        })
+                    return
+
+                target_ver = ''
+                try:
+                    t_rel = getattr(upd_info, 'TargetFullRelease', None) or getattr(upd_info, 'target_full_release', None)
+                    target_ver = str(getattr(t_rel, 'Version', None) or getattr(t_rel, 'version', '') or '')
+                except Exception:
+                    pass
+
+                def _on_progress(pct):
+                    try:
+                        p = int(max(0, min(100, int(pct))))
+                    except Exception:
+                        p = 0
+                    with _UPDATE_LOCK:
+                        _UPDATE_STATE.update({
+                            'state': 'downloading',
+                            'percent': p,
+                            'targetVersion': target_ver,
+                            'message': f'正在下载增量更新 v{target_ver}…' if target_ver else '正在下载增量更新…',
+                        })
+
+                with _UPDATE_LOCK:
+                    _UPDATE_STATE.update({
+                        'targetVersion': target_ver,
+                        'message': f'正在下载增量更新 v{target_ver}…' if target_ver else '正在下载增量更新…',
+                    })
+                mgr.download_updates(upd_info, _on_progress)
+                with _UPDATE_LOCK:
+                    _UPDATE_STATE.update({
+                        'state': 'installing',
+                        'percent': 100,
+                        'targetVersion': target_ver,
+                        'message': '增量更新下载完成，正在应用并重启服务…',
+                    })
+                time.sleep(0.5)
+                mgr.apply_updates_and_restart(upd_info)
+            except Exception as exc:
+                with _UPDATE_LOCK:
+                    _UPDATE_STATE.update({
+                        'state': 'error',
+                        'message': f'增量更新失败：{str(exc)[:160]}',
+                    })
+
+        threading.Thread(target=_vp_worker, daemon=True).start()
+        return 200, {'ok': True, 'update': snapshot}
+
     latest = _check_for_update(force=False)
     if not latest.get('ok'):
         return 422, {'ok': False, 'error': latest.get('error') or '无法获取最新版本信息'}
@@ -420,7 +505,6 @@ def _start_self_update():
     if not _is_allowed_update_url(url):
         return 422, {'ok': False, 'error': '更新下载地址不受信任'}
     target_ver = _sanitize_meta_str(latest.get('latestVersion') or '', 32) or 'latest'
-    mode = _detect_install_mode()
 
     with _UPDATE_LOCK:
         if _UPDATE_STATE.get('state') in ('downloading', 'installing'):
@@ -628,9 +712,19 @@ def _dependency_checks():
             installed = importlib_metadata.version(name)
             ok = True
         except importlib_metadata.PackageNotFoundError:
-            ok = optional
+            try:
+                mod = importlib.import_module(name)
+                installed = str(getattr(mod, '__version__', '') or '').strip() or '已内置'
+                ok = True
+            except Exception:
+                ok = optional
         except Exception:
-            ok = optional
+            try:
+                mod = importlib.import_module(name)
+                installed = str(getattr(mod, '__version__', '') or '').strip() or '已内置'
+                ok = True
+            except Exception:
+                ok = optional
         if not optional and not ok:
             core_ok = False
         packages.append({
@@ -978,8 +1072,8 @@ def _env_checks(dep_info=None):
     return [
         {'id': 'ffmpeg', 'label': 'FFmpeg', 'ok': bool(ffmpeg_path), 'detail': ffmpeg_path or '仅本地文件对齐需要（在线播放无需 FFmpeg）'},
         {'id': 'deps', 'label': 'Python 依赖', 'ok': deps_ok, 'detail': ' · '.join(dep_parts)},
-        {'id': 'model', 'label': 'HubertFA', 'ok': model_path.is_file(), 'detail': model_path.name if model_path.is_file() else '缺失（请从官方下载）'},
-        {'id': 'dicts', 'label': '三语词典', 'ok': len(loaded_langs) >= 3, 'detail': ' / '.join(loaded_langs) if loaded_langs else '未加载'},
+        {'id': 'model', 'label': 'HubertFA', 'ok': model_path.is_file(), 'detail': model_path.name if model_path.is_file() else '未下载（点击下方「导入 / 下载模型」获取）'},
+        {'id': 'dicts', 'label': '三语词典', 'ok': len(loaded_langs) >= 3, 'detail': ' / '.join(loaded_langs) if loaded_langs else '随 HubertFA 模型包导入/下载'},
         {'id': 'sudachi', 'label': 'SudachiPy', 'ok': has_sudachi, 'detail': '已启用日文汉字拆分' if has_sudachi else '未安装（仅假名）'},
         {'id': 'vocal', 'label': '人声分离', 'ok': bool(sep['ready']), 'detail': sep['activeModel'] if sep['ready'] else f"将 ONNX 模型放入 {sep['modelsDir']}"},
         {'id': 'key', 'label': '通信密钥', 'ok': key_path.is_file(), 'detail': '已生成（可选增强）' if key_path.is_file() else '未生成'},
@@ -1523,6 +1617,12 @@ def _is_existing_server_running(port: int) -> bool:
 
 
 if __name__ == '__main__':
+    if IS_FROZEN:
+        try:
+            import velopack as _vp
+            _vp.App().run()
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description='LyricAligner local alignment server')
     parser.add_argument('--no-tray', action='store_true', help='Disable Windows system tray icon')
     parser.add_argument('--port', type=int, default=None, help='Port to bind on 127.0.0.1 (1024-65535)')

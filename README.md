@@ -57,8 +57,8 @@
 3. 重启网易云音乐即可生效。仅使用纯前端音素预测与 AMLL 歌词库时，无需启动本地服务。
 
 ### 可选：启动本地对齐服务端
-- **Windows 安装包（推荐）**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-Setup-*.exe`，按向导完成安装（支持应用内一键检查并静默升级）。
-- **绿色免安装版**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-win64.zip`，解压后双击运行 `LyricAlignerServer.exe`（重复启动会自动唤起控制台）。
+- **Windows 安装包（推荐）**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-win-Setup.exe`，按向导完成安装（支持 Velopack 增量自动更新）。
+- **绿色免安装版**：前往 [GitHub Releases](https://github.com/SUlTlUS/LyricAligner/releases) 下载 `LyricAlignerServer-win-Portable.zip`，解压后双击运行 `LyricAlignerServer.exe`（重复启动会自动唤起控制台）。
 - **源码运行**：安装 Python `>= 3.10, < 3.13`，执行 `pip install -r server/requirements.txt`（如需日文汉字读音拆分，可另装 `sudachipy` 与 `sudachidict-core`），然后运行 `server/start.ps1`。
 - 首次启动且未安装模型时，会自动打开 Web 控制台，点击 **「导入 / 下载模型」** 获取 HubertFA 或人声分离模型即可热加载生效。
 

@@ -200,6 +200,7 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertFalse(old_api['compatible'])
 
     def test_dependency_checks(self):
+        import importlib.metadata as importlib_metadata
         import server as srv
         dep = srv._dependency_checks()
         self.assertTrue(dep['pythonOk'])
@@ -207,6 +208,19 @@ class TestSeparatorAndEngines(unittest.TestCase):
         names = {p['name'] for p in dep['packages']}
         for req in ('numpy', 'scipy', 'onnxruntime', 'pypinyin'):
             self.assertIn(req, names)
+
+        # Simulate frozen PyInstaller build where .dist-info metadata is absent.
+        with mock.patch.object(
+            srv.importlib_metadata,
+            'version',
+            side_effect=importlib_metadata.PackageNotFoundError('missing'),
+        ):
+            frozen_dep = srv._dependency_checks()
+            self.assertTrue(frozen_dep['coreOk'])
+            for pkg in frozen_dep['packages']:
+                if not pkg['optional']:
+                    self.assertTrue(pkg['ok'], f"{pkg['name']} should fall back to module import")
+                    self.assertTrue(bool(pkg['installed']))
 
     def test_align_runtime_empty_data_dir_no_crash(self):
         import align_runtime
@@ -305,6 +319,30 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertTrue(srv._is_allowed_update_url(info['installerAsset']['url']))
         self.assertFalse(srv._is_allowed_update_url('http://github.com/foo.exe'))
         self.assertFalse(srv._is_allowed_update_url('https://evil.example/foo.exe'))
+
+        vp_sample = {
+            'tag_name': 'v0.3.1',
+            'html_url': 'https://github.com/SUlTlUS/LyricAligner/releases/tag/v0.3.1',
+            'body': '## v0.3.1\n- velopack',
+            'published_at': '',
+            'assets': [
+                {
+                    'name': 'LyricAlignerServer-win-Setup.exe',
+                    'browser_download_url': 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-win-Setup.exe',
+                    'size': 46000000,
+                },
+                {
+                    'name': 'LyricAlignerServer-win-Portable.zip',
+                    'browser_download_url': 'https://github.com/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-win-Portable.zip',
+                    'size': 49000000,
+                },
+            ],
+        }
+        vp_info = srv._parse_release_info(vp_sample, current_version='0.3.0', install_mode='velopack')
+        self.assertTrue(vp_info['hasUpdate'])
+        self.assertTrue(vp_info['canAutoUpdate'])
+        self.assertEqual(vp_info['installerAsset']['name'], 'LyricAlignerServer-win-Setup.exe')
+        self.assertEqual(vp_info['zipAsset']['name'], 'LyricAlignerServer-win-Portable.zip')
 
     def test_web_update_parsers(self):
         import server as srv

@@ -1,4 +1,4 @@
-param([switch]$RequireInstaller)
+param([switch]$RequireVelopack)
 
 $ErrorActionPreference = 'Stop'
 $serverDir = $PSScriptRoot
@@ -28,42 +28,40 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $outDir = Join-Path $serverDir 'dist\LyricAlignerServer'
-    $dataDir = Join-Path $outDir 'data'
-    New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-
-    $zipPath = Join-Path $serverDir 'dist\LyricAlignerServer-win64.zip'
-    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    Compress-Archive -Path $outDir -DestinationPath $zipPath -CompressionLevel Optimal
-    Write-Output "Built: $zipPath"
-
-    $iscc = $null
-    $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
-    if ($isccCmd) {
-        $iscc = $isccCmd.Source
-    } else {
-        $candidates = @(
-            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
-        )
-        foreach ($cand in $candidates) {
-            if ($cand -and (Test-Path -LiteralPath $cand)) {
-                $iscc = $cand
-                break
-            }
-        }
+    $vpk = $null
+    $vpkCmd = Get-Command vpk -ErrorAction SilentlyContinue
+    if ($vpkCmd) {
+        $vpk = $vpkCmd.Source
+    } elseif ($env:USERPROFILE) {
+        $cand = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'
+        if (Test-Path -LiteralPath $cand) { $vpk = $cand }
     }
 
-    if ($iscc) {
-        $issPath = Join-Path $serverDir 'installer.iss'
-        & $iscc "/DMyAppVersion=$serverVersion" $issPath
+    if ($vpk) {
+        $vpkDir = Join-Path $serverDir 'dist\velopack'
+        New-Item -ItemType Directory -Path $vpkDir -Force | Out-Null
+        $iconPath = Join-Path $serverDir 'tray.ico'
+        & $vpk pack `
+            --packId LyricAlignerServer `
+            --packTitle "LyricAligner Server" `
+            --packVersion $serverVersion `
+            --packDir $outDir `
+            --mainExe LyricAlignerServer.exe `
+            --icon $iconPath `
+            --outputDir $vpkDir
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $setupPath = Join-Path $serverDir "dist\LyricAlignerServer-Setup-$serverVersion.exe"
-        Write-Output "Built: $setupPath"
-    } elseif ($RequireInstaller) {
-        Write-Error "Inno Setup 6 (ISCC.exe) not found, and -RequireInstaller was specified."
+        Write-Output "Built Velopack packages in: $vpkDir"
+    } elseif ($RequireVelopack) {
+        Write-Error "Velopack CLI (vpk) not found, and -RequireVelopack was specified."
         exit 1
     } else {
-        Write-Warning "Inno Setup 6 (ISCC.exe) not found; skipped installer build. Portable zip is ready."
+        Write-Warning "Velopack CLI (vpk) not found; falling back to portable zip."
+        $dataDir = Join-Path $outDir 'data'
+        New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+        $zipPath = Join-Path $serverDir 'dist\LyricAlignerServer-win64.zip'
+        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+        Compress-Archive -Path $outDir -DestinationPath $zipPath -CompressionLevel Optimal
+        Write-Output "Built: $zipPath"
     }
 } finally {
     Pop-Location

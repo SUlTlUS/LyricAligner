@@ -62,32 +62,30 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install dependencies & PyInstaller
+      - name: Install dependencies, PyInstaller & Velopack
         run: |
           python -m pip install --upgrade pip
-          pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller
+          pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller velopack
 
-      - name: Ensure Inno Setup 6
+      - name: Install Velopack CLI (vpk)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and -not (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup -y
+          if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
+            dotnet tool install -g vpk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.dotnet\tools"
 
       - name: Run server unit tests
         run: python server/test_engines.py
 
-      - name: Build LyricAlignerServer-win64.zip & Setup installer
+      - name: Build Velopack packages
         shell: pwsh
-        run: ./server/build_exe.ps1 -RequireInstaller
+        run: ./server/build_exe.ps1 -RequireVelopack
 
       - name: Upload server artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LyricAlignerServer-win64
-          path: |
-            server/dist/LyricAlignerServer-win64.zip
-            server/dist/LyricAlignerServer-Setup-*.exe
+          path: server/dist/velopack/*
           retention-days: 7
