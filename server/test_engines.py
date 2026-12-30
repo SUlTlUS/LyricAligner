@@ -396,6 +396,15 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertGreaterEqual(cx, 16)
         self.assertGreaterEqual(cy, 16)
 
+    def test_cli_args_ignores_velopack_flags(self):
+        import server as srv
+        args = srv._parse_cli_args(['--veloapp-firstrun', '0.3.0', '--port', '19765', '--no-tray'])
+        self.assertEqual(args.port, 19765)
+        self.assertTrue(args.no_tray)
+        args2 = srv._parse_cli_args(['--veloapp-updated', '0.3.1'])
+        self.assertIsNone(args2.port)
+        self.assertFalse(args2.no_tray)
+
 
 if __name__ == '__main__':
     unittest.main()

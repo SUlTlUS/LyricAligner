@@ -1628,62 +1628,83 @@ def _is_existing_server_running(port: int) -> bool:
         return False
 
 
-if __name__ == '__main__':
-    if IS_FROZEN:
-        try:
-            import velopack as _vp
-            _vp.App().run()
-        except Exception:
-            pass
+def _parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(description='LyricAligner local alignment server')
     parser.add_argument('--no-tray', action='store_true', help='Disable Windows system tray icon')
     parser.add_argument('--port', type=int, default=None, help='Port to bind on 127.0.0.1 (1024-65535)')
-    args = parser.parse_args()
+    # Ignore Velopack lifecycle flags such as --veloapp-firstrun / --veloapp-updated.
+    args, _unknown = parser.parse_known_args(argv)
+    return args
 
-    PORT = _resolve_startup_port(args.port)
-    _ACTIVE_NO_TRAY = bool(args.no_tray)
-    use_tray = (sys.platform == 'win32') and (not args.no_tray)
-    if _is_existing_server_running(PORT):
-        if use_tray:
+
+def _log_fatal_error(exc):
+    try:
+        import traceback
+        log_path = ROOT / 'rnp.log'
+        ts = time.strftime('%Y-%m-%d %H:%M:%S')
+        with open(log_path, 'a', encoding='utf-8') as fh:
+            fh.write(f'[{ts}] FATAL: {exc}\n{traceback.format_exc()}\n')
+    except Exception:
+        pass
+
+
+if __name__ == '__main__':
+    try:
+        if IS_FROZEN:
             try:
-                webbrowser.open(f'http://127.0.0.1:{PORT}/')
+                import velopack as _vp
+                _vp.App().run()
             except Exception:
                 pass
-        sys.exit(0)
-    with ThreadingHTTPServer(('127.0.0.1', PORT), Handler) as server:
-        _ACTIVE_SERVER = server
-        (ROOT / 'rnp.key').write_text(TOKEN, 'ascii')
-        if use_tray:
-            import tray
-            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-            server_thread.start()
-            if not _align_mod.is_ready():
-                def _open_first_run():
-                    try:
-                        webbrowser.open(f'http://127.0.0.1:{PORT}/')
-                    except Exception:
-                        pass
-                threading.Timer(0.6, _open_first_run).start()
-            try:
-                def _on_hwnd(hwnd):
-                    global _ACTIVE_TRAY_HWND
-                    _ACTIVE_TRAY_HWND = hwnd
+        args = _parse_cli_args()
 
-                tray.run_tray(
-                    port=PORT,
-                    icon_path=ICON_PATH,
-                    log_path=ROOT / 'rnp.log',
-                    start_script=APP_DIR / 'start.ps1',
-                    get_status_text=_tray_status_text,
-                    on_hwnd_ready=_on_hwnd,
-                )
-            except KeyboardInterrupt:
-                pass
-            finally:
-                server.shutdown()
-                server_thread.join(timeout=3)
-        else:
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+        PORT = _resolve_startup_port(args.port)
+        _ACTIVE_NO_TRAY = bool(args.no_tray)
+        use_tray = (sys.platform == 'win32') and (not args.no_tray)
+        if _is_existing_server_running(PORT):
+            if use_tray:
+                try:
+                    webbrowser.open(f'http://127.0.0.1:{PORT}/')
+                except Exception:
+                    pass
+            sys.exit(0)
+        with ThreadingHTTPServer(('127.0.0.1', PORT), Handler) as server:
+            _ACTIVE_SERVER = server
+            (ROOT / 'rnp.key').write_text(TOKEN, 'ascii')
+            if use_tray:
+                import tray
+                server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                server_thread.start()
+                if not _align_mod.is_ready():
+                    def _open_first_run():
+                        try:
+                            webbrowser.open(f'http://127.0.0.1:{PORT}/')
+                        except Exception:
+                            pass
+                    threading.Timer(0.6, _open_first_run).start()
+                try:
+                    def _on_hwnd(hwnd):
+                        global _ACTIVE_TRAY_HWND
+                        _ACTIVE_TRAY_HWND = hwnd
+
+                    tray.run_tray(
+                        port=PORT,
+                        icon_path=ICON_PATH,
+                        log_path=ROOT / 'rnp.log',
+                        start_script=APP_DIR / 'start.ps1',
+                        get_status_text=_tray_status_text,
+                        on_hwnd_ready=_on_hwnd,
+                    )
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    server.shutdown()
+                    server_thread.join(timeout=3)
+            else:
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+    except Exception as exc:
+        _log_fatal_error(exc)
+        raise
