@@ -210,24 +210,41 @@ jobs:
           } catch {
             Write-Warning "No previous Velopack release found for delta generation (normal on first Velopack release): $_"
           }
-          $feedPath = Join-Path $vpkDir 'releases.win.json'
-          if (Test-Path -LiteralPath $feedPath) {
-            $feed = Get-Content -LiteralPath $feedPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $targetCore = [version](($env:TARGET_VERSION -replace '^v', '') -split '-', 2)[0]
-            $hasSameOrNewer = $false
-            foreach ($a in @($feed.Assets)) {
-              if (-not $a.Version) { continue }
-              $avRaw = [string]$a.Version
-              $avCore = [version](($avRaw -replace '^v', '') -split '-', 2)[0]
-              if ($avCore -ge $targetCore) {
+          $files = @(Get-ChildItem -LiteralPath $vpkDir -Force -ErrorAction SilentlyContinue)
+          Write-Output "Downloaded files in ${vpkDir}: $(($files | ForEach-Object { $_.Name }) -join ', ')"
+          $targetCore = [version](($env:TARGET_VERSION -replace '^v', '') -split '-', 2)[0]
+          $hasSameOrNewer = $false
+          foreach ($f in $files) {
+            if ($f.Name -match '-(\d+\.\d+\.\d+)(?:[-.]|\.nupkg)') {
+              $fv = [version]$Matches[1]
+              if ($fv -ge $targetCore) {
                 $hasSameOrNewer = $true
-                Write-Warning "Downloaded release $avRaw is >= target $env:TARGET_VERSION; clearing feed for same-version rebuild."
+                Write-Warning "File $($f.Name) version $fv >= target $env:TARGET_VERSION; will clear feed."
                 break
               }
             }
-            if ($hasSameOrNewer) {
-              Get-ChildItem -LiteralPath $vpkDir -Force | Remove-Item -Recurse -Force
+            if ($f.Extension -eq '.json') {
+              try {
+                $obj = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                $items = if ($null -ne $obj.Assets) { @($obj.Assets) } elseif ($obj -is [System.Collections.IEnumerable]) { @($obj) } else { @() }
+                foreach ($a in $items) {
+                  if (-not $a.Version) { continue }
+                  $avCore = [version](([string]$a.Version -replace '^v', '') -split '-', 2)[0]
+                  if ($avCore -ge $targetCore) {
+                    $hasSameOrNewer = $true
+                    Write-Warning "Feed $($f.Name) contains version $($a.Version) >= target $env:TARGET_VERSION; will clear feed."
+                    break
+                  }
+                }
+              } catch {
+                Write-Warning "Could not parse $($f.Name): $_"
+              }
             }
+            if ($hasSameOrNewer) { break }
+          }
+          if ($hasSameOrNewer) {
+            Get-ChildItem -LiteralPath $vpkDir -Force | Remove-Item -Recurse -Force
+            Write-Output "Cleared $vpkDir for clean same-version rebuild ($env:TARGET_VERSION)."
           }
 
       - name: Run server unit tests
