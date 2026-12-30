@@ -2577,7 +2577,7 @@
 		titleRow.append(titleEl, verBadge);
 		const subEl = document.createElement('div');
 		subEl.style.cssText = 'font-size:12.5px;color:#9ca3af;';
-		subEl.textContent = 'BetterNCM 逐字歌词对齐插件 · 首次使用引导';
+		subEl.textContent = 'BetterNCM 逐字歌词插件 · 首次使用引导';
 		titleBox.append(titleRow, subEl);
 		head.append(logo, titleBox);
 
@@ -2603,8 +2603,8 @@
 		const steps = document.createElement('div');
 		steps.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
 		steps.append(
-			makeStep(1, '开箱即用', '缺少逐字歌词时立即启用纯前端音素预测（LyricAligner(音素)），离线可用；可在设置中开启「拦截网易云底层歌词 API（通用模式）」与 AMLL TTML 歌词库，并自定义官方 / AMLL / LyricAligner 优先级。'),
-			makeStep(2, '本地高精度对齐（可选）', '启动 LyricAlignerServer 并在控制台一键导入或下载 HubertFA / 人声分离模型，播放时自动完成真实歌声对齐并切换为 LyricAligner(模型)。'),
+			makeStep(1, '开箱即用', '缺少逐字歌词时使用纯前端音素预测，无需服务端；可在设置中开启「拦截网易云底层歌词 API（通用模式）」与 AMLL TTML 歌词库，并自定义官方 / AMLL / LyricAligner 优先级。'),
+			makeStep(2, '服务端高精度对齐（可选）', '启动 LyricAlignerServer 并在控制台一键导入或下载推理模型，播放时自动生成逐字歌词供下次播放使用。'),
 		);
 
 		const linksRow = document.createElement('div');
