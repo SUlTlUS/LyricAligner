@@ -3033,15 +3033,6 @@
 					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
 				}
 			));
-			coreGroup.appendChild(makeToggleCard(
-				'通用 API 模式优先使用 AMLL TTML 歌词库',
-				'拦截网易云官方歌词接口且无官方逐字时，优先查询 AMLL TTML DB 并注入逐字歌词（命中则跳过本地推理）。',
-				amllEnabled(),
-				(checked) => {
-					writeSetting('amll-enabled', checked);
-					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
-				}
-			));
 
 			// Configurable priority order card
 			const prioCard = document.createElement('div');
