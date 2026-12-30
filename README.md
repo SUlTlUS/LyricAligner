@@ -44,6 +44,7 @@
 ### 运行要求
 - **网易云音乐**：`>= 3.1.11`（仅支持 3.x）
 - **BetterNCM**：`>= 1.0.0`
+- **依赖插件**：[NCM Tweaks](https://github.com/eepytofu/ncm-tweaks)（`ncm-tweaks`，修复歌词同步偏移）
 - **本地对齐服务端（可选）**：Windows 64 位（免安装绿色版）或 Python `>= 3.10, < 3.13`（源码运行）
 - **FFmpeg（可选）**：**在线播放无需 FFmpeg**；仅在本地未加密音频文件对齐时需要安装并加入系统 `PATH`
 
