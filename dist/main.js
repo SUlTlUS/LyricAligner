@@ -2753,8 +2753,8 @@
 		const head = document.createElement('div');
 		head.style.cssText = 'display:flex;align-items:center;gap:12px;';
 		const logo = document.createElement('div');
-		logo.style.cssText = 'width:40px;height:40px;border-radius:11px;background:linear-gradient(135deg,#ff5147,#e60026);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:20px;flex-shrink:0;';
-		logo.textContent = 'L';
+		logo.style.cssText = 'width:40px;height:40px;border-radius:11px;background:linear-gradient(145deg,#0E4370 0%,#166298 55%,#1E86BA 100%);border:1px solid rgba(195,240,255,0.35);box-shadow:0 6px 16px rgba(14,67,112,0.30);display:flex;align-items:center;justify-content:center;flex-shrink:0;box-sizing:border-box;';
+		logo.innerHTML = '<svg viewBox="0 0 32 32" width="24" height="24" aria-hidden="true"><rect x="4.6" y="12.2" width="3.0" height="7.6" rx="1.5" fill="#FFFFFF" fill-opacity="0.96"/><rect x="9.6" y="8.0" width="3.0" height="16.0" rx="1.5" fill="#FFFFFF" fill-opacity="0.96"/><rect x="14.4" y="5.4" width="3.2" height="21.2" rx="1.6" fill="#B8F2FF"/><rect x="19.4" y="8.6" width="3.0" height="14.8" rx="1.5" fill="#FFFFFF" fill-opacity="0.96"/><rect x="24.4" y="12.6" width="3.0" height="6.8" rx="1.5" fill="#FFFFFF" fill-opacity="0.96"/></svg>';
 		const titleBox = document.createElement('div');
 		titleBox.style.cssText = 'display:flex;flex-direction:column;gap:2px;min-width:0;';
 		const titleRow = document.createElement('div');
