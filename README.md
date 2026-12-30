@@ -7,10 +7,6 @@
 
 面向新版网易云音乐（3.x）的独立逐字歌词对齐 [BetterNCM](https://github.com/MicroCBer/BetterNCM) 插件。为缺少官方逐字歌词的**在线播放与本地未加密音频**生成逐字时间轴，内置纯前端音素时长预测、AMLL TTML 开源逐字歌词库与可自定义来源优先级，并支持连接可选的本地多引擎歌声强制对齐服务端（HubertFA / 人声分离）。
 
-## 效果预览
-
-![LyricAligner Preview](src/preview.webp)
-
 ## 主要特性
 
 ### 纯前端音素预测（零延迟 · 离线可用）
