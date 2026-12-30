@@ -232,12 +232,24 @@ class TestSeparatorAndEngines(unittest.TestCase):
     def test_status_payload_hot_loads_languages(self):
         import align_runtime
         import server as srv
-        align_runtime.reload_model()
-        align_runtime.DICTS.clear()
-        payload = srv._status_payload()
-        self.assertIn('zh', payload['languages'])
-        self.assertIn('en', payload['languages'])
-        self.assertIn('ja', payload['languages'])
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / '1218_hfa_model_new_dict'
+            model_dir.mkdir(parents=True, exist_ok=True)
+            (model_dir / 'zh.txt').write_text('ni\tn i\n', 'utf-8')
+            (model_dir / 'en.txt').write_text('hi\th ay\n', 'utf-8')
+            (model_dir / 'ja.txt').write_text('a\ta\n', 'utf-8')
+            (model_dir / 'vocab.json').write_text(json.dumps({
+                'vocab': {'SP': 0, 'zh/n': 1, 'zh/i': 2, 'en/h': 3, 'en/ay': 4, 'ja/a': 5},
+                'dictionaries': {'zh': 'zh.txt', 'en': 'en.txt', 'ja': 'ja.txt'},
+            }), 'utf-8')
+            align_runtime.init_root(Path(tmp))
+            try:
+                payload = srv._status_payload()
+                self.assertIn('zh', payload['languages'])
+                self.assertIn('en', payload['languages'])
+                self.assertIn('ja', payload['languages'])
+            finally:
+                align_runtime.init_root(srv.ROOT)
 
     def test_single_instance_probe(self):
         import socket

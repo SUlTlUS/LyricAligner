@@ -101,7 +101,9 @@ async function replayTrace(traceRelPath, lines, { expectedStarts, forbiddenStart
 	return submitted;
 }
 
-test('trace 1 (pre-tweaks, PTS -973ms): both continuous lines submit with exact PCM length', async () => {
+const hasTrace = (rel) => fs.existsSync(path.resolve(__dirname, '../.cache/HubertFA/pts-check', rel));
+
+test('trace 1 (pre-tweaks, PTS -973ms): both continuous lines submit with exact PCM length', { skip: !hasTrace('trace.json') }, async () => {
 	const lines = [
 		{ time: 82000, duration: 5000, originalLyric: '测试第一句歌词' },
 		{ time: 89000, duration: 6000, originalLyric: '测试第二句歌词' },
@@ -110,7 +112,7 @@ test('trace 1 (pre-tweaks, PTS -973ms): both continuous lines submit with exact 
 	assert.equal(submitted.length, 2);
 });
 
-test('trace 2 (pre-tweaks, 2 seeks): line spanning seek is dropped, post-seek lines submit', async () => {
+test('trace 2 (pre-tweaks, 2 seeks): line spanning seek is dropped, post-seek lines submit', { skip: !hasTrace('repeat/trace.json') }, async () => {
 	const lines = [
 		{ time: 17000, duration: 4000, originalLyric: '跨越拖动的一句' },
 		{ time: 33000, duration: 5000, originalLyric: '拖动后的第一句' },
@@ -122,7 +124,7 @@ test('trace 2 (pre-tweaks, 2 seeks): line spanning seek is dropped, post-seek li
 	});
 });
 
-test('trace 3 (NCM Tweaks 0.4.4, PTS +310ms): all 3 lines submit cleanly without seek resets', async () => {
+test('trace 3 (NCM Tweaks 0.4.4, PTS +310ms): all 3 lines submit cleanly without seek resets', { skip: !hasTrace('after-tweaks/trace.json') }, async () => {
 	const lines = [
 		{ time: 72000, duration: 5000, originalLyric: '补丁后第一句歌词' },
 		{ time: 78000, duration: 5000, originalLyric: '补丁后第二句歌词' },
