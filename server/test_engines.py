@@ -1,0 +1,252 @@
+"""Unit tests for separator.py and engines.py."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+SERVER_DIR = Path(__file__).resolve().parent
+HUBERT_ROOT = SERVER_DIR.parents[1] / 'HubertFA'
+sys.path.insert(0, str(SERVER_DIR))
+
+from separator import VocalSeparator, _classify_input_shape, _istft_channel, _stft_channel
+from engines import EngineManager, align_recognized_to_lyric, is_rap_line
+
+
+class _DummyAlign:
+    DICTS = {'zh': {}, 'en': {}, 'ja': {}}
+
+    def align(self, audio, txt, offset, lang='zh'):
+        return [{'text': txt[0], 'start_ms': int(offset), 'end_ms': int(offset) + 500, 'start_char': 0, 'end_char': 1}]
+
+    def tokenize_line(self, txt, lang_hint='zh'):
+        return [(0, 1, txt[0], ['zh/a'])] if txt else []
+
+
+class TestSeparatorAndEngines(unittest.TestCase):
+    def test_shape_classification_and_stft_roundtrip(self):
+        kind_mdx, spec_mdx = _classify_input_shape([1, 4, 3072, 256])
+        self.assertEqual(kind_mdx, 'mdx')
+        self.assertEqual(spec_mdx['n_fft'], 6144)
+
+        kind_rof, spec_rof = _classify_input_shape([1, 2, 352800])
+        self.assertEqual(kind_rof, 'roformer')
+        self.assertEqual(spec_rof['chunk_samples'], 352800)
+
+        t = np.linspace(0, 0.25, 11025, endpoint=False, dtype=np.float32)
+        sig = 0.5 * np.sin(2 * np.pi * 440.0 * t).astype(np.float32)
+        win = np.hanning(1024).astype(np.float32)
+        spec = _stft_channel(sig, 1024, 256, win)
+        rec = _istft_channel(spec, 1024, 256, win, len(sig))
+        self.assertEqual(len(rec), len(sig))
+        self.assertLess(float(np.max(np.abs(rec - sig))), 1e-4)
+
+    def test_separator_graceful_fallback_without_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sep = VocalSeparator(Path(tmp) / 'vocal')
+            wave = np.ones(4410, dtype=np.float32) * 0.2
+            out, did = sep.separate_vocals(wave)
+            self.assertFalse(did)
+            self.assertEqual(len(out), len(wave))
+            self.assertFalse(sep.status()['ready'])
+
+    def test_is_rap_line(self):
+        self.assertTrue(is_rap_line('one two three four five six seven eight nine', 1500))
+        self.assertTrue(is_rap_line('一二三四五六七八九十十一十二', 1500))
+        self.assertFalse(is_rap_line('slow singing line', 4000))
+        self.assertFalse(is_rap_line('short', 400))
+
+    def test_align_recognized_to_lyric_multilang(self):
+        rec_ko = [
+            {'text': '사랑', 'start_ms': 1000, 'end_ms': 1800},
+            {'text': '영원히', 'start_ms': 2200, 'end_ms': 3200},
+        ]
+        ko_out = align_recognized_to_lyric('사랑해요 영원히', rec_ko, 1000, 3000)
+        self.assertGreaterEqual(len(ko_out), 6)
+        for i in range(1, len(ko_out)):
+            self.assertGreaterEqual(ko_out[i]['start_ms'], ko_out[i - 1]['end_ms'])
+
+        rec_fr = [
+            {'text': 'je', 'start_ms': 500, 'end_ms': 700},
+            {'text': 'cœur', 'start_ms': 1600, 'end_ms': 2400},
+        ]
+        fr_out = align_recognized_to_lyric('je aime cœur', rec_fr, 500, 2500)
+        self.assertEqual(len(fr_out), 3)
+        self.assertEqual(fr_out[0]['start_ms'], 500)
+        self.assertEqual(fr_out[2]['text'], 'cœur')
+
+    def test_engine_config_persistence_and_routing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = EngineManager(Path(tmp), _DummyAlign())
+            # Default routes zh/ja/en to hubertfa
+            self.assertEqual(mgr.resolve_engine(lang='zh', text='你好', length_ms=2000), 'hubertfa')
+            self.assertEqual(mgr.resolve_engine(lang='ja', text='心が', length_ms=2000), 'hubertfa')
+
+            # Persist config changes
+            mgr.update_config({
+                'port': 19888,
+                'engine': 'auto',
+                'primarySingingEngine': 'sofa',
+                'vocalSeparation': True,
+                'fallbackEngine': 'whisperx',
+            })
+            mgr2 = EngineManager(Path(tmp), _DummyAlign())
+            cfg = mgr2.get_config()
+            self.assertEqual(cfg['port'], 19888)
+            mgr2.update_config({'port': 80})  # out of range ignored
+            self.assertEqual(mgr2.get_config()['port'], 19888)
+            self.assertEqual(cfg['primarySingingEngine'], 'sofa')
+            self.assertTrue(cfg['vocalSeparation'])
+            self.assertEqual(cfg['fallbackEngine'], 'whisperx')
+
+            # Mock sofa + sherpa + whisperx readiness
+            fake_status = {
+                'hubertfa': {'ready': True},
+                'sofa': {'ready': True},
+                'sherpa': {'ready': True},
+                'whisperx': {'ready': True},
+            }
+            with mock.patch.object(mgr2, 'engine_statuses', return_value=fake_status):
+                # Singing uses primarySingingEngine (sofa)
+                self.assertEqual(mgr2.resolve_engine(lang='zh', text='你好', length_ms=3000), 'sofa')
+                # Korean / French / Rap route to configured fallbackEngine (whisperx)
+                self.assertEqual(mgr2.resolve_engine(lang='ko', text='사랑해', length_ms=3000), 'whisperx')
+                self.assertEqual(mgr2.resolve_engine(lang='fr', text='mon cœur', length_ms=3000), 'whisperx')
+                self.assertEqual(
+                    mgr2.resolve_engine(lang='en', text='one two three four five six seven eight nine', length_ms=1500),
+                    'whisperx',
+                )
+                # Explicit override wins
+                mgr2.update_config({'engine': 'sherpa'})
+                self.assertEqual(mgr2.resolve_engine(lang='zh', text='你好', length_ms=3000), 'sherpa')
+
+    def test_model_manager_import_zip_and_security(self):
+        import io
+        import zipfile
+        from model_manager import ModelManager, validate_download_url, _safe_extract_archive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mm = ModelManager(Path(tmp))
+            # Raw file import & delete
+            raw = b'dummy-onnx-bytes'
+            res = mm.import_stream('vocal', 'test_vocal.onnx', io.BytesIO(raw), len(raw))
+            self.assertTrue(res['ok'])
+            self.assertTrue((Path(tmp) / 'models' / 'vocal' / 'test_vocal.onnx').is_file())
+            mm.delete_file('vocal', 'test_vocal.onnx')
+            self.assertFalse((Path(tmp) / 'models' / 'vocal' / 'test_vocal.onnx').is_file())
+
+            # Safe zip extraction (flattened)
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, 'w') as zf:
+                zf.writestr('nested/model.onnx', b'abc')
+                zf.writestr('nested/tokens.txt', b'a 0\n')
+                zf.writestr('nested/ignore.exe', b'nope')
+            zbytes = zbuf.getvalue()
+            zres = mm.import_stream('sherpa', 'bundle.zip', io.BytesIO(zbytes), len(zbytes))
+            self.assertEqual(sorted(zres['files']), ['model.onnx', 'tokens.txt'])
+            self.assertFalse((Path(tmp) / 'models' / 'sherpa' / 'ignore.exe').exists())
+
+            # Zip-slip rejection
+            bad_zip = Path(tmp) / 'bad.zip'
+            with zipfile.ZipFile(bad_zip, 'w') as zf:
+                zf.writestr('../escape.onnx', b'evil')
+            with self.assertRaises(ValueError):
+                _safe_extract_archive(bad_zip, Path(tmp) / 'models' / 'sofa')
+
+            # Download URL allowlist / SSRF rejection
+            self.assertTrue(validate_download_url('https://github.com/wolfgitpr/HubertFA/releases/download/v0.0.7/x.zip'))
+            with self.assertRaises(ValueError):
+                validate_download_url('http://169.254.169.254/latest/meta-data/')
+            with self.assertRaises(ValueError):
+                validate_download_url('https://evil.example.com/model.onnx')
+
+    def test_version_manifest_sync(self):
+        import re
+        root_dir = SERVER_DIR.parent
+        ver_data = json.loads((root_dir / 'version.json').read_text('utf-8'))
+        manifest_data = json.loads((root_dir / 'manifest.json').read_text('utf-8'))
+        main_js = (root_dir / 'main.js').read_text('utf-8')
+        m_ver = re.search(r"const PLUGIN_VERSION = '([^']+)'", main_js)
+        m_api = re.search(r"const API_VERSION = (\d+)", main_js)
+        self.assertIsNotNone(m_ver)
+        self.assertIsNotNone(m_api)
+        import server as srv
+        self.assertEqual(manifest_data['version'], ver_data['pluginVersion'])
+        self.assertEqual(m_ver.group(1), ver_data['pluginVersion'])
+        self.assertEqual(int(m_api.group(1)), ver_data['apiVersion'])
+        self.assertEqual(srv.SERVER_VERSION, ver_data['serverVersion'])
+        self.assertEqual(srv.API_VERSION, ver_data['apiVersion'])
+
+    def test_semver_and_plugin_compat(self):
+        import server as srv
+        self.assertEqual(srv._compare_semver('0.3.0', '0.3.0'), 0)
+        self.assertEqual(srv._compare_semver('0.3.1', '0.3.0'), 1)
+        self.assertEqual(srv._compare_semver('0.2.9', '0.3.0'), -1)
+        self.assertEqual(srv._compare_semver('1.0.0-beta.1', '1.0.0'), 0)
+        self.assertTrue(srv._check_plugin_compat('0.3.0', 1)['compatible'])
+        self.assertEqual(srv._check_plugin_compat('0.3.0', 1)['level'], 'ok')
+        old_plugin = srv._check_plugin_compat('0.2.0', 1)
+        self.assertFalse(old_plugin['compatible'])
+        self.assertEqual(old_plugin['level'], 'incompatible')
+        bad_api = srv._check_plugin_compat('0.3.0', 2)
+        self.assertFalse(bad_api['compatible'])
+        self.assertEqual(bad_api['level'], 'incompatible')
+        old_api = srv._check_plugin_compat('0.3.0', 0)
+        self.assertFalse(old_api['compatible'])
+
+    def test_dependency_checks(self):
+        import server as srv
+        dep = srv._dependency_checks()
+        self.assertTrue(dep['pythonOk'])
+        self.assertTrue(dep['coreOk'])
+        names = {p['name'] for p in dep['packages']}
+        for req in ('numpy', 'scipy', 'onnxruntime', 'pypinyin'):
+            self.assertIn(req, names)
+
+    def test_align_runtime_empty_data_dir_no_crash(self):
+        import align_runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            align_runtime.init_root(Path(tmp))
+            try:
+                self.assertFalse(align_runtime.is_ready())
+                self.assertFalse(align_runtime.ensure_loaded(load_session=True))
+                spans = align_runtime.predict_line('你好世界', 1000, 3000, lang='zh')
+                self.assertGreaterEqual(len(spans), 4)
+                with self.assertRaises(RuntimeError):
+                    align_runtime.align(np.zeros(44100, dtype=np.float32), '你好', 0, lang='zh')
+            finally:
+                align_runtime.init_root(HUBERT_ROOT)
+
+    def test_tray_frozen_autostart_command(self):
+        import tray
+        with mock.patch.object(sys, 'frozen', True, create=True), \
+             mock.patch.object(sys, 'executable', r'C:\Apps\LyricAlignerServer\LyricAlignerServer.exe'):
+            cmd = tray._autostart_command(Path(r'C:\Apps\LyricAlignerServer\start.ps1'))
+            self.assertTrue(cmd.startswith('"') and cmd.endswith('"'))
+            self.assertIn('LyricAlignerServer.exe', cmd)
+            self.assertNotIn('powershell.exe', cmd.lower())
+
+    def test_status_payload_hot_loads_languages(self):
+        import align_runtime
+        import server as srv
+        align_runtime.reload_model()
+        align_runtime.DICTS.clear()
+        payload = srv._status_payload()
+        self.assertIn('zh', payload['languages'])
+        self.assertIn('en', payload['languages'])
+        self.assertIn('ja', payload['languages'])
+
+    def test_single_instance_probe(self):
+        import socket
+        import server as srv
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            unused_port = s.getsockname()[1]
+        self.assertFalse(srv._is_existing_server_running(unused_port))
+
+
+if __name__ == '__main__':
+    unittest.main()

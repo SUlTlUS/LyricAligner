@@ -1,0 +1,2136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LyricAligner Server</title>
+<style>
+:root {
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --card: #ebedf0;
+  --card-hover: #e3e6ea;
+  --text: #181a1f;
+  --muted: #68707d;
+  --border: rgba(24, 26, 31, 0.08);
+  --accent: #ff3b30;
+  --accent-hover: #e62e23;
+  --accent-soft: rgba(255, 59, 48, 0.12);
+  --ok: #16a34a;
+  --ok-soft: rgba(22, 163, 74, 0.12);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --select: #2563eb;
+  --select-soft: rgba(37, 99, 235, 0.10);
+  --shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  --radius: 14px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111216;
+    --surface: #181a20;
+    --card: #22252d;
+    --card-hover: #292d37;
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --border: rgba(255, 255, 255, 0.08);
+    --accent: #ff453a;
+    --accent-hover: #ff5b52;
+    --accent-soft: rgba(255, 69, 58, 0.18);
+    --ok: #22c55e;
+    --ok-soft: rgba(34, 197, 94, 0.16);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.16);
+    --select: #60a5fa;
+    --select-soft: rgba(96, 165, 250, 0.16);
+    --shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.container {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 28px 20px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.logo {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #ff5147, #e60026);
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-weight: 800;
+  font-size: 18px;
+  box-shadow: 0 6px 16px rgba(230, 0, 38, 0.28);
+}
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.badge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.badge.off {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 2s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+.sub {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+button, select, input {
+  font: inherit;
+  color: inherit;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+.btn:hover { background: var(--card); }
+.btn:active { transform: translateY(1px); }
+.btn.primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+.btn.primary:hover { background: var(--accent-hover); }
+.btn.live-on {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: transparent;
+}
+.live-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+.live-bar.visible { display: flex; }
+.live-select {
+  max-width: 100%;
+  min-width: 220px;
+  flex: 1;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+}
+.search-input {
+  padding: 6px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  font-size: 12.5px;
+  min-width: 190px;
+}
+.song-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 10px;
+}
+.song-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.song-card:hover { background: var(--card-hover); }
+.song-card.selected {
+  border-color: var(--select);
+  background: var(--select-soft);
+}
+.song-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.song-name {
+  font-size: 14px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.song-artist {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.song-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.song-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.song-progress > div {
+  height: 100%;
+  background: var(--ok);
+  border-radius: 999px;
+}
+.song-meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.btn.xs {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+.song-detail {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+.song-detail.visible { display: flex; }
+.song-lines {
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 4px;
+}
+.song-line-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-size: 12.5px;
+  text-align: left;
+}
+.song-line-row:hover { background: var(--card-hover); }
+.song-line-row.active {
+  border-color: var(--select);
+  background: var(--select-soft);
+}
+.song-line-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  min-width: 46px;
+}
+.song-line-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.song-line-count {
+  font-size: 11px;
+  color: var(--muted);
+}
+.eng-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 780px) {
+  .eng-grid { grid-template-columns: 1fr; }
+}
+.eng-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.eng-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.eng-title {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.eng-desc {
+  font-size: 12px;
+  color: var(--muted);
+}
+.eng-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.eng-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn:disabled, .eng-btn:disabled, .eng-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.mm-preset.disabled {
+  opacity: 0.52;
+}
+.mm-preset.disabled .mm-preset-title {
+  color: var(--muted);
+}
+.btn.downloaded, .btn.downloaded:disabled {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: transparent;
+  opacity: 1;
+  cursor: default;
+}
+.eng-btn.active {
+  background: var(--select);
+  color: #fff;
+  border-color: transparent;
+}
+.eng-select {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+}
+.sw {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 22px;
+  flex-shrink: 0;
+}
+.sw input { opacity: 0; width: 0; height: 0; }
+.sw-slider {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: rgba(127, 134, 148, 0.42);
+  cursor: pointer;
+  transition: background 0.16s ease;
+}
+.sw-slider::before {
+  content: '';
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  left: 3px;
+  top: 3px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.16s ease;
+}
+.sw input:checked + .sw-slider { background: var(--ok); }
+.sw input:checked + .sw-slider::before { transform: translateX(16px); }
+.vocal-tag {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  margin-left: 4px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(15, 17, 22, 0.56);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.modal-backdrop.open { display: flex; }
+.modal-dialog {
+  width: min(760px, 100%);
+  max-height: 86vh;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+}
+.modal-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.model-item {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.model-item.highlight {
+  border-color: var(--select);
+  background: var(--select-soft);
+}
+.model-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.model-item-name {
+  font-size: 14px;
+  font-weight: 700;
+}
+.model-item-meta {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.model-item-meta code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+}
+.model-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.model-link {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--select);
+  text-decoration: none;
+}
+.model-link:hover {
+  text-decoration: none;
+  background: var(--select-soft);
+  border-color: var(--select);
+}
+.mm-section {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mm-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.mm-row input[type="text"], .mm-row input[type="url"] {
+  flex: 1;
+  min-width: 210px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+}
+.mm-preset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.mm-preset-info {
+  min-width: 0;
+  flex: 1;
+}
+.mm-preset-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+.mm-preset-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.mm-progress {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--select-soft);
+  border: 1px solid var(--border);
+}
+.mm-progress.visible { display: flex; }
+.mm-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.mm-bar > div {
+  height: 100%;
+  width: 0%;
+  background: var(--select);
+  transition: width 0.2s ease;
+}
+.mm-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.mm-file-row:last-child { border-bottom: none; }
+.mm-file-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal-note {
+  margin-top: 4px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--select-soft);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.55;
+}
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 820px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 480px) {
+  .kpi-grid { grid-template-columns: 1fr; }
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  box-shadow: var(--shadow);
+}
+.kpi-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.kpi-val {
+  font-size: 24px;
+  font-weight: 800;
+  margin-top: 6px;
+  letter-spacing: -0.02em;
+}
+.kpi-meta {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.check-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.check-pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+.timeline {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: stretch;
+}
+.tok {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 44px;
+  position: relative;
+  overflow: hidden;
+}
+.tok-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--accent);
+}
+.tok-text {
+  font-size: 15px;
+  font-weight: 700;
+}
+.tok-ms {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th, td {
+  text-align: left;
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+th {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+tr:last-child td { border-bottom: none; }
+.ep {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--card);
+}
+.empty {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 18px 0;
+  text-align: center;
+}
+.footer-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 720px) {
+  .footer-grid { grid-template-columns: 1fr; }
+}
+.steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.steps b { color: var(--text); }
+.notice {
+  font-size: 12.5px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="header">
+    <div class="brand">
+      <div class="logo">L</div>
+      <div>
+        <div class="title-row">
+          <h1>LyricAligner Server</h1>
+          <span class="badge" id="verBadge">v0.3.0</span>
+          <span class="badge" id="alignBadge">Align v—</span>
+          <span class="badge ok" id="liveBadge"><span class="dot"></span>连接中</span>
+        </div>
+        <p class="sub">本地多引擎歌词逐字对齐服务</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="btn" id="copyBtn" type="button">复制服务地址</button>
+      <button class="btn" id="refreshBtn" type="button">立即刷新</button>
+    </div>
+  </header>
+
+  <section class="footer-grid">
+    <div class="panel">
+      <h2 class="section-title" style="margin-bottom:10px;">开箱使用</h2>
+      <ol class="steps">
+        <li><b>启动服务</b>：双击 <code>LyricAlignerServer.exe</code>（绿色包）或按 <code>server/requirements.txt</code> 安装 Python <b>3.10–3.12</b> 依赖后运行 <code>server/start.ps1</code>；首次未安装模型时会自动打开本控制台，点击下方「导入 / 下载模型」即可获取 HubertFA / 人声分离模型并热加载生效。服务运行于 <b id="quickStartAddr">127.0.0.1:19764</b>（重复启动自动唤起本页，支持自定义端口与托盘开机自启；在线播放无需 FFmpeg，本地文件对齐需安装 FFmpeg）。</li>
+        <li><b>安装插件</b>：在 BetterNCM 安装 <b>LyricAligner</b>（留空密钥自动认证并校验版本兼容）；支持桥接歌词插件直接联动，或在插件设置开启「拦截网易云底层歌词 API（通用模式）」兼容原生歌词页与其他插件（内置 <b>AMLL TTML DB</b> 支持，按 官方 YRC &gt; AMLL &gt; LyricAligner 优先，不重复推理）。</li>
+        <li><b>播放体验</b>：遇到缺少逐字歌词的歌曲，先用纯前端音素预测零延迟显示 <code>LyricAligner(音素)</code>（离线可用），服务端在线时自动完成真实音频对齐与按歌曲分组缓存并切换为 <code>LyricAligner(模型)</code>。</li>
+      </ol>
+    </div>
+    <div class="panel">
+      <h2 class="section-title" style="margin-bottom:10px;">开源协议与说明</h2>
+      <div class="notice">
+        <div>插件与服务端：<b>MIT License</b>（版本契约见 <code>version.json</code>，运行依赖见 <code>server/requirements.txt</code>，第三方声明见 <code>THIRD_PARTY_NOTICES.txt</code>）。</div>
+        <div>核心运行依赖：<b>NumPy</b> / <b>SciPy</b>（BSD）、<b>ONNX Runtime</b>（MIT）、<b>pypinyin</b>（MIT）、<b>FFmpeg</b>（通过系统 PATH 调用，LGPL/GPL）。</div>
+        <div>对齐与分离生态：<b>HubertFA</b>（Apache-2.0）、<b>SudachiPy</b>（Apache-2.0）、<b>UVR / MDX-Net</b>（MIT）；实验性 / 计划支持：<b>SOFA</b>、<b>Sherpa-ONNX</b>（Apache-2.0）、<b>WhisperX</b>（BSD）。</div>
+        <div><b>本程序不包含也不再分发任何预训练模型权重</b>。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="kpi-grid">
+    <div class="panel">
+      <div class="kpi-label">服务状态</div>
+      <div class="kpi-val" id="uptimeVal">—</div>
+      <div class="kpi-meta" id="procMeta">PID — · 端口 19764</div>
+      <div class="kpi-meta" id="pluginCompatMeta">尚未检测到插件连接</div>
+    </div>
+    <div class="panel">
+      <div class="kpi-label">支持语种</div>
+      <div class="kpi-val" id="langsVal">—</div>
+      <div class="kpi-meta">支持中 / 英 / 日及混合歌词</div>
+    </div>
+    <div class="panel">
+      <div class="kpi-label">推理统计</div>
+      <div class="kpi-val" id="countVal">0</div>
+      <div class="kpi-meta" id="countMeta">在线 0 · 本地 0 · 预测 0 · 均耗时 0 ms</div>
+    </div>
+    <div class="panel">
+      <div class="kpi-label">环境自检</div>
+      <div class="checks" id="checksWrap"><span class="check-pill">检测中…</span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="section-head">
+      <div class="title-row">
+        <h2 class="section-title">对齐引擎与人声分离</h2>
+        <button class="btn xs" id="modelGuideBtn" type="button">模型说明</button>
+        <button class="btn xs" id="modelManageBtn" type="button">导入 / 下载模型</button>
+      </div>
+      <span class="kpi-meta" id="engineSaveMeta">修改后立即生效并自动保存</span>
+    </div>
+    <div class="eng-grid">
+      <div class="eng-card">
+        <div>
+          <div class="eng-title">引擎路由模式</div>
+          <div class="eng-desc">自动模式按语种与语速在歌唱模型与多语种/说唱模型之间切换</div>
+        </div>
+        <div class="eng-pills" id="engineModePills">
+          <button class="eng-btn" data-engine="auto" type="button">自动路由</button>
+          <button class="eng-btn" data-engine="hubertfa" type="button">HubertFA</button>
+          <button class="eng-btn" data-engine="sofa" type="button" disabled>SOFA (实验性)</button>
+          <button class="eng-btn" data-engine="sherpa" type="button" disabled>Sherpa-ONNX (实验性)</button>
+          <button class="eng-btn" data-engine="whisperx" type="button" disabled>WhisperX (计划支持)</button>
+        </div>
+        <div class="eng-row">
+          <span class="eng-desc">默认主引擎</span>
+          <select class="eng-select" id="primaryEngineSelect">
+            <option value="hubertfa">HubertFA</option>
+            <option value="sofa" disabled>SOFA（实验性）</option>
+          </select>
+        </div>
+        <div class="eng-row">
+          <span class="eng-desc">韩语 / 法语 / 说唱补齐引擎</span>
+          <select class="eng-select" id="fallbackEngineSelect" disabled>
+            <option value="sherpa" disabled>Sherpa-ONNX（实验性 · 需装依赖）</option>
+            <option value="whisperx" disabled>WhisperX（计划支持 · 需装依赖）</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="eng-card">
+          <div class="eng-row">
+            <div>
+              <div class="eng-title">人声分离前置（MDX-Net / Mel-Band-RoFormer）</div>
+              <div class="eng-desc" id="vocalStatusText">不限语种 · 对齐前去除伴奏提取人声（适合摇滚/电音/重鼓点，CPU 耗时增加）</div>
+            </div>
+            <label class="sw"><input type="checkbox" id="vocalSepToggle"><span class="sw-slider"></span></label>
+          </div>
+          <div class="eng-row">
+            <span class="eng-desc">分离模型</span>
+            <select class="eng-select" id="vocalModelSelect"><option value="">未检测到 .onnx 模型</option></select>
+          </div>
+        </div>
+
+        <div class="eng-card">
+          <div class="eng-row">
+            <div>
+              <div class="eng-title">运行端口</div>
+              <div class="eng-desc" id="portMetaText">修改端口后请同步更新插件「高级设置 → 服务地址」</div>
+            </div>
+          </div>
+          <div class="mm-row">
+            <input type="number" id="portInput" min="1024" max="65535" step="1" value="19764" class="eng-select" style="width:110px;">
+            <button class="btn xs" id="savePortBtn" type="button">保存端口</button>
+            <button class="btn primary xs" id="restartPortBtn" type="button">保存并重启</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="section-head">
+      <h2 class="section-title">实时逐字对齐 / 音素时间轴</h2>
+      <button class="btn live-on" id="followLiveBtn" type="button">● 跟随实时中</button>
+    </div>
+    <div class="live-bar" id="liveLineBar">
+      <span class="badge ok" id="livePredictBadge">实时时间轴 · 等待数据</span>
+      <select class="live-select" id="liveLineSelect" title="选择当前歌曲时间轴行"></select>
+    </div>
+    <div class="kpi-meta" id="predictMeta" style="margin-top:8px;">暂无实时对齐数据，播放缺少逐字歌词的歌曲后会自动显示当前行的时间轴。</div>
+    <div class="timeline" id="timeline"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-head">
+      <div class="title-row">
+        <h2 class="section-title">按歌曲分组缓存</h2>
+        <span class="badge" id="songCacheSummary">共 0 首 · 0 行</span>
+      </div>
+      <div class="header-actions">
+        <input class="search-input" id="songSearchInput" type="search" placeholder="搜索歌名 / 歌手 / ID…">
+        <button class="btn" id="clearAllSongsBtn" type="button">清空全部</button>
+      </div>
+    </div>
+    <div class="song-list" id="songCacheList">
+      <div class="empty" style="grid-column:1 / -1;">暂无歌曲缓存，播放歌曲完成对齐后会自动按歌曲分组保存。</div>
+    </div>
+    <div class="song-detail" id="songDetailWrap">
+      <div class="section-head" style="margin-bottom:0;">
+        <div class="kpi-meta" id="songDetailTitle">—</div>
+        <button class="btn xs" id="closeSongDetailBtn" type="button">收起详情</button>
+      </div>
+      <div class="song-lines" id="songDetailLines"></div>
+      <div class="timeline" id="songDetailTimeline" style="margin-top:4px;"></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="section-head">
+      <h2 class="section-title">最近请求日志</h2>
+      <div class="header-actions">
+        <span class="kpi-meta" id="lastSyncMeta">上次更新 —</span>
+        <span class="kpi-meta" id="cacheMeta">内存缓存 0 / 1500</span>
+        <button class="btn" id="togglePollBtn" type="button">暂停自动刷新</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr><th>时间</th><th>接口</th><th>引擎</th><th>语种</th><th>内容</th><th>词数</th><th>耗时</th><th>状态</th></tr>
+        </thead>
+        <tbody id="logsBody">
+          <tr><td colspan="8" class="empty">暂无请求，播放缺少逐字歌词的歌曲后会自动显示。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="modelGuideModal" role="dialog" aria-modal="true" aria-labelledby="modelGuideTitle">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <h2 class="modal-title" id="modelGuideTitle">模型能力与支持范围说明</h2>
+      <button class="btn xs" id="closeModelGuideBtn" type="button">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div id="modelGuideList" style="display:flex;flex-direction:column;gap:10px;"></div>
+      <div class="modal-note">
+        <b>自动路由说明：</b>「自动路由」模式下，常规中 / 日 / 英歌词优先交由「默认主引擎」（HubertFA 或 SOFA）；检测到韩语、法语或高词密度说唱行时，自动切换至已就绪的补齐引擎（Sherpa-ONNX / WhisperX）。若开启人声分离且已放置模型，会先去除伴奏再送入对齐引擎。本程序不打包任何模型权重；无后端或尚无真实对齐结果时，由插件自带的纯前端音素预测（中文拼音位图、英文词典、日文罗马音锚点、韩语与法语音节规则）提供零延迟兜底。
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modelManageModal" role="dialog" aria-modal="true" aria-labelledby="modelManageTitle">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <h2 class="modal-title" id="modelManageTitle">导入 / 下载模型</h2>
+      <button class="btn xs" id="closeModelManageBtn" type="button">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="mm-section">
+        <div class="eng-title">1. 从本地导入模型文件</div>
+        <div class="eng-desc">支持 .onnx / .json / .txt / .yaml / .zip / .tar.bz2 / .tar.gz（压缩包会自动安全解压）</div>
+        <div class="mm-row">
+          <select class="eng-select" id="importTargetSelect">
+            <option value="vocal">人声分离 (models/vocal/)</option>
+            <option value="sofa" disabled>SOFA（实验性 · 需 ONNX）</option>
+            <option value="sherpa" disabled>Sherpa-ONNX（实验性 · 需装依赖）</option>
+            <option value="hubertfa">HubertFA (1218_hfa_model_new_dict/)</option>
+          </select>
+          <input type="file" id="importFileInput" accept=".onnx,.json,.txt,.yaml,.yml,.zip,.tar.bz2,.tar.gz,.tgz" style="flex:1;min-width:180px;font-size:12px;">
+          <button class="btn primary xs" id="startImportBtn" type="button">开始导入</button>
+          <button class="btn xs" id="openModelDirBtn" type="button">打开目录</button>
+        </div>
+        <div class="mm-progress" id="uploadProgressBox">
+          <div class="eng-row">
+            <span class="kpi-meta" id="uploadProgressText">准备上传…</span>
+          </div>
+          <div class="mm-bar"><div id="uploadProgressFill"></div></div>
+        </div>
+      </div>
+
+      <div class="mm-section">
+        <div class="eng-title">2. 官方模型一键下载</div>
+        <div class="mm-progress" id="dlProgressBox">
+          <div class="eng-row">
+            <span class="kpi-meta" id="dlProgressText">—</span>
+            <button class="btn xs" id="cancelDlBtn" type="button">取消下载</button>
+          </div>
+          <div class="mm-bar"><div id="dlProgressFill"></div></div>
+        </div>
+        <div id="modelPresetsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div class="eng-desc" style="margin-top:4px;">自定义官方链接下载（仅允许 https:// GitHub / Hugging Face 域名）：</div>
+        <div class="mm-row">
+          <select class="eng-select" id="customDlTarget">
+            <option value="vocal">人声分离</option>
+            <option value="sofa" disabled>SOFA（实验性 · 需 ONNX）</option>
+            <option value="sherpa" disabled>Sherpa-ONNX（实验性 · 需装依赖）</option>
+            <option value="hubertfa">HubertFA</option>
+          </select>
+          <input type="url" id="customDlUrl" placeholder="https://github.com/... 或 https://huggingface.co/...">
+          <button class="btn xs" id="startCustomDlBtn" type="button">开始下载</button>
+        </div>
+      </div>
+
+      <div class="mm-section">
+        <div class="eng-row">
+          <div class="eng-title">3. 已导入的模型与配置文件</div>
+          <button class="btn xs" id="refreshModelsBtn" type="button">刷新列表</button>
+        </div>
+        <div id="modelTargetsList" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let polling = true;
+let endpointUrl = 'http://127.0.0.1:19764/line';
+let baseUptimeSec = null;
+let baseFetchedAt = 0;
+let statusInFlight = false;
+let refreshFeedbackTimer = null;
+let followLive = true;
+let lastLiveId = 0;
+let lastLiveActiveIdx = -1;
+let lastLiveMeta = null;
+let liveLines = [];
+let allSongSummaries = [];
+let lastSongSig = '';
+let selectedSongKey = '';
+let selectedSongData = null;
+let selectedSongLineIdx = -1;
+
+const renderTimelineInto = (el, tokens) => {
+  const list = tokens || [];
+  const maxDur = Math.max(1, ...list.map((t) => t.end_ms - t.start_ms));
+  el.innerHTML = '';
+  for (const t of list) {
+    const dur = t.end_ms - t.start_ms;
+    const node = document.createElement('div');
+    node.className = 'tok';
+    node.title = `${t.text}: ${t.start_ms}–${t.end_ms} ms`;
+    const tx = document.createElement('div');
+    tx.className = 'tok-text';
+    tx.textContent = t.text;
+    const ms = document.createElement('div');
+    ms.className = 'tok-ms';
+    ms.textContent = dur + 'ms';
+    const bar = document.createElement('div');
+    bar.className = 'tok-bar';
+    bar.style.width = Math.round((dur / maxDur) * 100) + '%';
+    node.append(tx, ms, bar);
+    el.appendChild(node);
+  }
+};
+
+const renderSongDetailLines = () => {
+  const wrap = $('songDetailWrap');
+  const linesEl = $('songDetailLines');
+  const tlEl = $('songDetailTimeline');
+  if (!selectedSongKey || !selectedSongData) {
+    wrap.classList.remove('visible');
+    return;
+  }
+  wrap.classList.add('visible');
+  const lines = selectedSongData.lines || [];
+  const name = selectedSongData.songName || selectedSongData.songId;
+  const artist = selectedSongData.artist ? ` · ${selectedSongData.artist}` : '';
+  $('songDetailTitle').textContent = `${name}${artist}（共 ${lines.length} 行 · Align v${selectedSongData.alignVersion || '—'}）`;
+  linesEl.innerHTML = '';
+  if (!lines.length) {
+    linesEl.innerHTML = '<div class="empty">暂无行数据</div>';
+    tlEl.innerHTML = '';
+    return;
+  }
+  if (selectedSongLineIdx < 0 || selectedSongLineIdx >= lines.length) {
+    selectedSongLineIdx = 0;
+  }
+  lines.forEach((line, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'song-line-row' + (i === selectedSongLineIdx ? ' active' : '');
+    const tEl = document.createElement('span');
+    tEl.className = 'song-line-time';
+    tEl.textContent = fmtMsTime(line.start);
+    const txEl = document.createElement('span');
+    txEl.className = 'song-line-text';
+    txEl.textContent = line.text || '—';
+    const cEl = document.createElement('span');
+    cEl.className = 'song-line-count';
+    cEl.textContent = `${(line.tokens || []).length} 词`;
+    btn.append(tEl, txEl, cEl);
+    btn.addEventListener('click', () => {
+      selectedSongLineIdx = i;
+      renderSongDetailLines();
+    });
+    linesEl.appendChild(btn);
+  });
+  renderTimelineInto(tlEl, (lines[selectedSongLineIdx] || {}).tokens || []);
+};
+
+const fetchSongDetail = async (songKey) => {
+  try {
+    const res = await fetch('/api/song-cache?key=' + encodeURIComponent(songKey) + '&_=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) {
+      if (selectedSongKey === songKey) {
+        selectedSongKey = '';
+        selectedSongData = null;
+        renderSongDetailLines();
+      }
+      return;
+    }
+    const data = await res.json();
+    if (selectedSongKey !== songKey) return;
+    selectedSongData = data;
+    renderSongDetailLines();
+  } catch (_) {}
+};
+
+const renderSongCacheList = () => {
+  const listEl = $('songCacheList');
+  const q = ($('songSearchInput').value || '').trim().toLowerCase();
+  const filtered = allSongSummaries.filter((s) => {
+    if (!q) return true;
+    return [s.songName, s.artist, s.songId, s.songKey]
+      .some((v) => String(v || '').toLowerCase().includes(q));
+  });
+  const totalSongs = allSongSummaries.length;
+  const totalLines = allSongSummaries.reduce((acc, s) => acc + (s.alignedLines || 0), 0);
+  $('songCacheSummary').textContent = `共 ${totalSongs} 首 · ${totalLines} 行`;
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="empty" style="grid-column:1 / -1;">${totalSongs ? '没有匹配的歌曲缓存。' : '暂无歌曲缓存，播放歌曲完成对齐后会自动按歌曲分组保存。'}</div>`;
+    return;
+  }
+  listEl.innerHTML = '';
+  for (const s of filtered) {
+    const card = document.createElement('div');
+    card.className = 'song-card' + (s.songKey === selectedSongKey ? ' selected' : '');
+
+    const top = document.createElement('div');
+    top.className = 'song-card-top';
+    const info = document.createElement('div');
+    info.style.minWidth = '0';
+    info.style.flex = '1';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'song-name';
+    nameEl.textContent = s.songName || s.songId;
+    nameEl.title = s.songName || s.songId;
+    const artistEl = document.createElement('div');
+    artistEl.className = 'song-artist';
+    artistEl.textContent = s.artist || (s.mode === 'online' ? `ID ${s.songId}` : '本地音频');
+    info.append(nameEl, artistEl);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn xs';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      try {
+        await fetch('/api/song-cache/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ songKey: s.songKey }),
+        });
+        if (selectedSongKey === s.songKey) {
+          selectedSongKey = '';
+          selectedSongData = null;
+          selectedSongLineIdx = -1;
+          renderSongDetailLines();
+        }
+        lastSongSig = '';
+        fetchStatus();
+      } catch (_) {}
+    });
+    top.append(info, delBtn);
+
+    const pills = document.createElement('div');
+    pills.className = 'song-pills';
+    const modePill = document.createElement('span');
+    modePill.className = 'badge';
+    modePill.textContent = s.mode === 'local' ? '本地' : '在线';
+    const langPill = document.createElement('span');
+    langPill.className = 'badge';
+    langPill.textContent = String(s.lang || 'auto').toUpperCase();
+    const tokPill = document.createElement('span');
+    tokPill.className = 'badge';
+    tokPill.textContent = `${s.tokenCount || 0} 词`;
+    pills.append(modePill, langPill, tokPill);
+
+    const prog = document.createElement('div');
+    prog.className = 'song-progress';
+    const pct = Math.min(100, Math.round(((s.alignedLines || 0) / Math.max(1, s.totalLines || s.alignedLines || 1)) * 100));
+    const fill = document.createElement('div');
+    fill.style.width = pct + '%';
+    prog.appendChild(fill);
+
+    const metaRow = document.createElement('div');
+    metaRow.className = 'song-meta-row';
+    const leftMeta = document.createElement('span');
+    leftMeta.textContent = `已缓存 ${s.alignedLines || 0} / ${s.totalLines || s.alignedLines || 0} 行`;
+    const rightMeta = document.createElement('span');
+    rightMeta.textContent = String(s.updatedAt || '').slice(5, 16) || '—';
+    metaRow.append(leftMeta, rightMeta);
+
+    card.append(top, pills, prog, metaRow);
+    card.addEventListener('click', () => {
+      if (selectedSongKey === s.songKey) {
+        selectedSongKey = '';
+        selectedSongData = null;
+        selectedSongLineIdx = -1;
+        renderSongDetailLines();
+        renderSongCacheList();
+        return;
+      }
+      selectedSongKey = s.songKey;
+      selectedSongLineIdx = 0;
+      renderSongCacheList();
+      fetchSongDetail(s.songKey);
+    });
+    listEl.appendChild(card);
+  }
+};
+
+const fmtMsTime = (ms) => {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const m = String(Math.floor(totalSec / 60)).padStart(2, '0');
+  const s = String(totalSec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+};
+
+const updateFollowBtn = () => {
+  const btn = $('followLiveBtn');
+  btn.classList.toggle('live-on', followLive);
+  btn.textContent = followLive ? '● 跟随实时中' : '恢复实时跟随';
+};
+
+const renderTimeline = (tokens, metaText) => {
+  const list = tokens || [];
+  const maxDur = Math.max(1, ...list.map((t) => t.end_ms - t.start_ms));
+  $('predictMeta').textContent = metaText;
+  const tl = $('timeline');
+  tl.innerHTML = '';
+  for (const t of list) {
+    const dur = t.end_ms - t.start_ms;
+    const el = document.createElement('div');
+    el.className = 'tok';
+    el.title = `${t.text}: ${t.start_ms}–${t.end_ms} ms`;
+    const tx = document.createElement('div');
+    tx.className = 'tok-text';
+    tx.textContent = t.text;
+    const ms = document.createElement('div');
+    ms.className = 'tok-ms';
+    ms.textContent = dur + 'ms';
+    const bar = document.createElement('div');
+    bar.className = 'tok-bar';
+    bar.style.width = Math.round((dur / maxDur) * 100) + '%';
+    el.append(tx, ms, bar);
+    tl.appendChild(el);
+  }
+};
+
+const applyLiveLine = (line, posIdx, meta) => {
+  if (!line) return;
+  if ($('liveLineSelect').options.length > posIdx) {
+    $('liveLineSelect').value = String(posIdx);
+  }
+  const langLabel = String(meta.lang || 'auto').toUpperCase();
+  const total = meta.totalLines || liveLines.length || 1;
+  $('livePredictBadge').textContent = `实时时间轴 · ${meta.time || '—'} · ${langLabel} · 第 ${posIdx + 1} / ${total} 行`;
+  const tokens = line.tokens || [];
+  renderTimeline(
+    tokens,
+    `实时时间轴 · ${meta.time || '—'} · ${langLabel} · 第 ${posIdx + 1} / ${total} 行 · 共 ${tokens.length} 个词元 · 耗时 ${meta.elapsedMs ?? 0} ms`
+  );
+};
+
+const fetchLatestPredictLines = async (expectedId) => {
+  try {
+    const res = await fetch('/api/latest-predict?_=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) return;
+    const snap = await res.json();
+    if (snap.id !== expectedId) return;
+    liveLines = Array.isArray(snap.lines) ? snap.lines : [];
+    const sel = $('liveLineSelect');
+    sel.innerHTML = '';
+    liveLines.forEach((line, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      const preview = String(line.text || '').trim();
+      const shortText = preview.length > 28 ? preview.slice(0, 28) + '…' : preview;
+      opt.textContent = `#${i + 1} ${fmtMsTime(line.start)} ${shortText}`;
+      sel.appendChild(opt);
+    });
+    if (followLive && lastLiveActiveIdx >= 0 && lastLiveActiveIdx < liveLines.length) {
+      sel.value = String(lastLiveActiveIdx);
+    }
+  } catch (_) {}
+};
+
+const fmtUptime = (sec) => {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+};
+
+const fmtNow = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
+
+const updateUptimeTick = () => {
+  if (baseUptimeSec === null || !baseFetchedAt) return;
+  const elapsed = Math.floor((Date.now() - baseFetchedAt) / 1000);
+  $('uptimeVal').textContent = fmtUptime(baseUptimeSec + Math.max(0, elapsed));
+};
+
+const renderStatus = (data) => {
+  endpointUrl = data.endpoint || endpointUrl;
+  baseUptimeSec = Number(data.uptimeSec || 0);
+  baseFetchedAt = Date.now();
+  $('verBadge').textContent = `Server v${data.serverVersion || data.version || '0.3.0'} · API v${data.apiVersion || 1}`;
+  $('alignBadge').textContent = 'Align v' + (data.alignVersion || '—');
+  const badge = $('liveBadge');
+  badge.className = 'badge ok';
+  badge.innerHTML = '<span class="dot"></span>运行中';
+
+  $('uptimeVal').textContent = fmtUptime(baseUptimeSec);
+  $('lastSyncMeta').textContent = '上次更新 ' + fmtNow();
+  if ($('quickStartAddr')) $('quickStartAddr').textContent = '127.0.0.1:' + (data.port || 19764);
+  const pyVer = data.dependencies?.pythonVersion || '—';
+  $('procMeta').textContent = `PID ${data.pid} · 端口 ${data.port} · Python ${pyVer}`;
+  const pluginEl = $('pluginCompatMeta');
+  if (pluginEl) {
+    const p = data.connectedPlugin;
+    if (!p) {
+      pluginEl.textContent = `尚未检测到插件连接（最低要求 v${data.minPluginVersion || '0.3.0'}）`;
+      pluginEl.style.color = '';
+    } else if (p.level === 'ok' || (p.compatible && !p.reason)) {
+      pluginEl.textContent = `已连接插件 v${p.pluginVersion}（兼容 · ${p.lastSeen || '—'}）`;
+      pluginEl.style.color = 'var(--ok)';
+    } else {
+      pluginEl.textContent = `插件 v${p.pluginVersion}：${p.reason || '版本存在差异'}`;
+      pluginEl.style.color = p.compatible ? 'var(--warn)' : 'var(--accent)';
+    }
+  }
+  $('langsVal').textContent = (data.languages || []).map((l) => l.toUpperCase()).join(' / ') || '—';
+
+  const st = data.stats || {};
+  const total = (st.pcmCount || 0) + (st.lineCount || 0) + (st.predictCount || 0);
+  $('countVal').textContent = total.toLocaleString();
+  $('countMeta').textContent = `在线 ${st.pcmCount || 0} · 本地 ${st.lineCount || 0} · 预测 ${st.predictCount || 0} · 均耗时 ${st.avgInferMs || 0} ms`;
+  $('cacheMeta').textContent = `内存缓存 ${st.cacheSize || 0} / ${st.cacheMax || 1500}（命中 ${st.cacheHits || 0}）`;
+
+  const checksWrap = $('checksWrap');
+  checksWrap.innerHTML = '';
+  for (const c of (data.checks || [])) {
+    const span = document.createElement('span');
+    span.className = 'check-pill' + (c.ok ? '' : ' warn');
+    span.textContent = (c.ok ? '✓ ' : '! ') + c.label;
+    span.title = c.detail || '';
+    checksWrap.appendChild(span);
+  }
+
+  const body = $('logsBody');
+  const logs = data.recentLogs || [];
+  if (!logs.length) {
+    body.innerHTML = '<tr><td colspan="8" class="empty">暂无请求，播放缺少逐字歌词的歌曲后会自动显示。</td></tr>';
+  } else {
+    body.innerHTML = '';
+    for (const row of logs) {
+      const tr = document.createElement('tr');
+      const cells = [
+        row.time,
+        null,
+        '__ENGINE__',
+        (row.lang || '-').toUpperCase(),
+        row.text || '—',
+        String(row.tokens ?? 0),
+        row.ms + ' ms',
+        String(row.status),
+      ];
+      cells.forEach((val, idx) => {
+        const td = document.createElement('td');
+        if (idx === 1) {
+          const code = document.createElement('span');
+          code.className = 'ep';
+          code.textContent = row.endpoint;
+          td.appendChild(code);
+        } else if (val === '__ENGINE__') {
+          if (row.engine) {
+            const ep = document.createElement('span');
+            ep.className = 'ep';
+            ep.textContent = row.engine;
+            td.appendChild(ep);
+            if (row.vocalSep) {
+              const vt = document.createElement('span');
+              vt.className = 'vocal-tag';
+              vt.textContent = '+人声';
+              td.appendChild(vt);
+            }
+          } else {
+            td.textContent = '—';
+          }
+        } else {
+          td.textContent = val;
+          if (idx === 7) td.style.color = row.status === 200 ? 'var(--ok)' : 'var(--accent)';
+        }
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    }
+  }
+
+  renderEngineConfig(data);
+  if (data.modelDownload) updateDownloadProgress(data.modelDownload);
+
+  const lp = data.latestPredict;
+  const liveBar = $('liveLineBar');
+  if (lp && lp.id) {
+    liveBar.classList.add('visible');
+    lastLiveMeta = lp;
+    if (lp.id !== lastLiveId) {
+      lastLiveId = lp.id;
+      lastLiveActiveIdx = -1;
+      fetchLatestPredictLines(lp.id);
+    }
+    if (followLive && lp.activeLine && (lp.activeIdx !== lastLiveActiveIdx || lastLiveActiveIdx === -1)) {
+      lastLiveActiveIdx = lp.activeIdx;
+      applyLiveLine(lp.activeLine, lp.activeIdx, lp);
+    } else if (!followLive && lp.activeLine) {
+      const langLabel = String(lp.lang || 'auto').toUpperCase();
+      $('livePredictBadge').textContent = `实时时间轴 · ${lp.time || '—'} · ${langLabel} · 第 ${lp.activeIdx + 1} / ${lp.totalLines || 1} 行`;
+    }
+  } else {
+    liveBar.classList.remove('visible');
+    $('predictMeta').textContent = '暂无实时对齐数据，播放缺少逐字歌词的歌曲后会自动显示当前行的时间轴。';
+    $('timeline').innerHTML = '';
+  }
+
+  allSongSummaries = Array.isArray(data.songCaches) ? data.songCaches : [];
+  const nextSig = allSongSummaries.map((s) => `${s.songKey}:${s.alignedLines}:${s.totalLines}:${s.updatedAt}`).join('|')
+    + '::' + ($('songSearchInput').value || '').trim();
+  if (nextSig !== lastSongSig) {
+    lastSongSig = nextSig;
+    if (selectedSongKey && !allSongSummaries.some((s) => s.songKey === selectedSongKey)) {
+      selectedSongKey = '';
+      selectedSongData = null;
+      selectedSongLineIdx = -1;
+      renderSongDetailLines();
+    } else if (selectedSongKey) {
+      fetchSongDetail(selectedSongKey);
+    }
+    renderSongCacheList();
+  }
+};
+
+const fetchStatus = async (manual = false) => {
+  if (statusInFlight) return;
+  statusInFlight = true;
+  const refreshBtn = $('refreshBtn');
+  if (manual) {
+    clearTimeout(refreshFeedbackTimer);
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = '刷新中…';
+  }
+  let ok = false;
+  try {
+    const res = await fetch('/api/status?_=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    renderStatus(await res.json());
+    ok = true;
+  } catch (_) {
+    baseFetchedAt = 0;
+    const badge = $('liveBadge');
+    badge.className = 'badge off';
+    badge.textContent = '已断开';
+  } finally {
+    statusInFlight = false;
+    if (manual) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = ok ? '已刷新' : '刷新失败';
+      refreshFeedbackTimer = setTimeout(() => {
+        refreshBtn.textContent = '立即刷新';
+      }, 800);
+    }
+  }
+};
+
+$('copyBtn').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(endpointUrl);
+    $('copyBtn').textContent = '已复制';
+    setTimeout(() => { $('copyBtn').textContent = '复制服务地址'; }, 1200);
+  } catch (_) {}
+});
+$('refreshBtn').addEventListener('click', () => fetchStatus(true));
+$('togglePollBtn').addEventListener('click', () => {
+  polling = !polling;
+  $('togglePollBtn').textContent = polling ? '暂停自动刷新' : '恢复自动刷新';
+});
+$('followLiveBtn').addEventListener('click', () => {
+  followLive = !followLive;
+  updateFollowBtn();
+  if (followLive) {
+    if (lastLiveMeta && lastLiveMeta.activeLine) {
+      lastLiveActiveIdx = lastLiveMeta.activeIdx;
+      applyLiveLine(lastLiveMeta.activeLine, lastLiveMeta.activeIdx, lastLiveMeta);
+    }
+    fetchStatus();
+  }
+});
+$('liveLineSelect').addEventListener('change', () => {
+  const idx = parseInt($('liveLineSelect').value, 10);
+  if (Number.isNaN(idx) || !liveLines[idx] || !lastLiveMeta) return;
+  followLive = false;
+  updateFollowBtn();
+  applyLiveLine(liveLines[idx], idx, lastLiveMeta);
+});
+$('songSearchInput').addEventListener('input', () => {
+  lastSongSig = '';
+  renderSongCacheList();
+});
+$('closeSongDetailBtn').addEventListener('click', () => {
+  selectedSongKey = '';
+  selectedSongData = null;
+  selectedSongLineIdx = -1;
+  renderSongDetailLines();
+  renderSongCacheList();
+});
+$('clearAllSongsBtn').addEventListener('click', async () => {
+  if (!allSongSummaries.length) return;
+  try {
+    await fetch('/api/song-cache/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true }),
+    });
+    selectedSongKey = '';
+    selectedSongData = null;
+    selectedSongLineIdx = -1;
+    lastSongSig = '';
+    renderSongDetailLines();
+    fetchStatus();
+  } catch (_) {}
+});
+
+let lastEngineCfgSig = '';
+let latestEnginesMap = {};
+let latestVocalStatus = {};
+
+const MODEL_GUIDE_ITEMS = [
+  {
+    id: 'hubertfa',
+    pillLabel: 'HubertFA · 中/英/日',
+    title: 'HubertFA（默认歌唱引擎）',
+    scope: '支持中文、英文、日文（含 SudachiPy 日文汉字拆分）及混合歌词行。',
+    strength: '专为歌声训练，对长拖音、转音边界准度高；需从官方自行下载 ONNX 模型权重，不随本程序分发。',
+    setup: '模型目录：<code>HubertFA/1218_hfa_model_new_dict/model.onnx</code>',
+    links: [
+      { label: 'GitHub Releases', url: 'https://github.com/wolfgitpr/HubertFA/releases' },
+      { label: 'Discussions', url: 'https://github.com/wolfgitpr/HubertFA/discussions' },
+    ],
+  },
+  {
+    id: 'sofa',
+    pillLabel: 'SOFA · 实验性',
+    title: 'SOFA（实验性 · 歌唱对齐）',
+    scope: '上游模型覆盖多语种歌声；当前服务端复用现有分词与词典，支持中文、英文、日文。',
+    strength: '需自行准备已导出的 ONNX 权重（上游大多仅提供 .ckpt，暂不能直接导入 .ckpt 使用）。与 HubertFA 同属 DiffSinger 生态。',
+    setup: '放入已导出的 <code>*.onnx</code> 与 <code>vocab.json</code> 到 <code>HubertFA/models/sofa/</code>',
+    links: [
+      { label: '预训练模型分享 (Discussions)', url: 'https://github.com/qiuqiao/SOFA/discussions/categories/pretrained-model-sharing' },
+      { label: 'SOFA 仓库', url: 'https://github.com/qiuqiao/SOFA' },
+    ],
+  },
+  {
+    id: 'vocal',
+    pillLabel: '人声分离 · 不限语种',
+    title: 'MDX-Net / Mel-Band-RoFormer（人声分离前置）',
+    scope: '不做歌词对齐，仅在对齐前去除伴奏提取人声，不限语种。',
+    strength: '显著减少摇滚、电音、重鼓点与伴奏盖过人声时的偏移；纯 CPU 推理耗时会有明显增加。',
+    setup: '放入 MDX-Net 或 Mel-Band-RoFormer 的 <code>*.onnx</code> 到 <code>HubertFA/models/vocal/</code>',
+    links: [
+      { label: 'UVR 模型仓库 (TRvlvr/model_repo)', url: 'https://github.com/TRvlvr/model_repo/releases' },
+      { label: 'UVR 项目主页', url: 'https://github.com/Anjok07/ultimatevocalremovergui' },
+    ],
+  },
+  {
+    id: 'sherpa',
+    pillLabel: 'Sherpa-ONNX · 实验性',
+    title: 'Sherpa-ONNX（实验性 · 需安装依赖）',
+    scope: '补齐韩语、法语、高速说唱（Rap），同时支持中 / 英 / 日。',
+    strength: '暂不能仅通过导入模型使用，还需在服务端 Python 环境另装 sherpa-onnx；纯 ONNX 推理，CPU 速度较快。',
+    setup: '在服务端 Python 环境安装 <code>sherpa-onnx</code>，并放入 <code>*.onnx</code> 与 <code>tokens.txt</code> 到 <code>HubertFA/models/sherpa/</code>',
+    links: [
+      { label: 'ASR 预训练模型 (asr-models)', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models' },
+    ],
+  },
+  {
+    id: 'whisperx',
+    pillLabel: 'WhisperX · 计划支持',
+    title: 'WhisperX / faster-whisper（计划支持）',
+    scope: '支持韩语、法语、高速说唱及全语种口语/混唱。',
+    strength: '目前不能通过导入模型直接使用，需在服务端 Python 环境单独安装 whisperx 或 faster-whisper（后续计划完善一键集成）。',
+    setup: '在服务端 Python 环境安装 <code>whisperx</code> 或 <code>faster-whisper</code>（缓存目录 <code>HubertFA/models/whisper/</code>）',
+    links: [
+      { label: 'WhisperX', url: 'https://github.com/m-bain/whisperX' },
+      { label: 'faster-whisper', url: 'https://github.com/SYSTRAN/faster-whisper' },
+    ],
+  },
+];
+
+const renderModelGuide = (highlightId = '') => {
+  const listEl = $('modelGuideList');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  for (const item of MODEL_GUIDE_ITEMS) {
+    const isVocal = item.id === 'vocal';
+    const live = isVocal ? latestVocalStatus : (latestEnginesMap[item.id] || {});
+    const ready = Boolean(live.ready);
+    const detail = isVocal
+      ? (ready ? `当前模型：${live.activeModel}` : '未检测到 .onnx 模型')
+      : (live.detail || (ready ? '已就绪' : '未就绪'));
+
+    const card = document.createElement('div');
+    card.className = 'model-item' + (item.id === highlightId ? ' highlight' : '');
+    card.dataset.modelId = item.id;
+
+    const head = document.createElement('div');
+    head.className = 'model-item-head';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'model-item-name';
+    nameEl.textContent = item.title;
+    const badge = document.createElement('span');
+    badge.className = 'check-pill' + (ready ? '' : ' warn');
+    badge.textContent = ready ? '✓ 已就绪' : '! 未就绪';
+    badge.title = detail;
+    head.append(nameEl, badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'model-item-meta';
+    const line1 = document.createElement('div');
+    line1.textContent = '支持范围：' + item.scope;
+    const line2 = document.createElement('div');
+    line2.textContent = '特点：' + item.strength;
+    const line3 = document.createElement('div');
+    line3.innerHTML = '配置：' + item.setup + `（当前：${detail}）`;
+    meta.append(line1, line2, line3);
+
+    card.append(head, meta);
+    if (Array.isArray(item.links) && item.links.length) {
+      const linkRow = document.createElement('div');
+      linkRow.className = 'model-links';
+      for (const lnk of item.links) {
+        const a = document.createElement('a');
+        a.className = 'model-link';
+        a.href = lnk.url;
+        a.target = '_blank';
+        a.rel = 'noreferrer';
+        a.textContent = '↗ ' + lnk.label;
+        linkRow.appendChild(a);
+      }
+      card.appendChild(linkRow);
+    }
+    listEl.appendChild(card);
+  }
+  if (highlightId) {
+    const target = listEl.querySelector(`[data-model-id="${highlightId}"]`);
+    if (target) target.scrollIntoView({ block: 'nearest' });
+  }
+};
+
+const openModelGuide = (highlightId = '') => {
+  renderModelGuide(highlightId);
+  $('modelGuideModal').classList.add('open');
+};
+
+const closeModelGuide = () => {
+  $('modelGuideModal').classList.remove('open');
+};
+
+const fmtSize = (bytes) => {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+};
+
+let lastDlStatus = '';
+const updateDownloadProgress = (dl) => {
+  const box = $('dlProgressBox');
+  const txt = $('dlProgressText');
+  const fill = $('dlProgressFill');
+  const cancelBtn = $('cancelDlBtn');
+  if (!dl || !box) return;
+  const st = dl.status || 'idle';
+  if (st === 'idle') {
+    box.classList.remove('visible');
+    lastDlStatus = st;
+    return;
+  }
+  box.classList.add('visible');
+  cancelBtn.style.display = st === 'downloading' ? '' : 'none';
+  fill.style.width = Math.min(100, Math.max(0, Number(dl.percent) || 0)) + '%';
+  if (st === 'downloading') {
+    const speedMb = ((Number(dl.speedKbps) || 0) / 1024).toFixed(2);
+    const totalStr = dl.totalBytes > 0 ? ` / ${fmtSize(dl.totalBytes)}` : '';
+    txt.textContent = `正在下载 ${dl.filename}：${fmtSize(dl.downloadedBytes)}${totalStr}（${dl.percent}% · ${speedMb} MB/s）`;
+  } else if (st === 'extracting') {
+    txt.textContent = `正在安全解压 ${dl.filename}…`;
+  } else if (st === 'done') {
+    const ex = Array.isArray(dl.extracted) && dl.extracted.length ? `（已解压 ${dl.extracted.length} 个文件）` : '';
+    txt.textContent = `✓ 下载完成：${dl.filename}${ex}`;
+    if (lastDlStatus === 'downloading' || lastDlStatus === 'extracting') {
+      lastEngineCfgSig = '';
+      fetchModelsState();
+      fetchStatus();
+    }
+  } else if (st === 'cancelled') {
+    txt.textContent = '下载已取消';
+  } else if (st === 'error') {
+    txt.textContent = `下载失败：${dl.error || '未知错误'}`;
+  }
+  lastDlStatus = st;
+};
+
+const renderModelsState = (data) => {
+  const presetsEl = $('modelPresetsList');
+  presetsEl.innerHTML = '';
+  for (const p of (data.presets || [])) {
+    const isExp = p.id === 'sherpa-sensevoice';
+    const row = document.createElement('div');
+    row.className = 'mm-preset' + (isExp ? ' disabled' : '');
+    const info = document.createElement('div');
+    info.className = 'mm-preset-info';
+    const t = document.createElement('div');
+    t.className = 'mm-preset-title';
+    const tag = isExp ? '（实验性 · 需另装 sherpa-onnx）' : '';
+    t.textContent = `${p.label} · ${p.sizeLabel}${tag}`;
+    const d = document.createElement('div');
+    d.className = 'mm-preset-desc';
+    d.textContent = p.desc + (isExp ? '；仅导入模型不可用，还需在服务端安装 sherpa-onnx。' : '');
+    info.append(t, d);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    if (p.installed) {
+      btn.className = 'btn xs downloaded';
+      btn.disabled = true;
+      btn.textContent = '✓ 已下载';
+      btn.title = '模型已存在（如需重新下载请先在下方文件列表中删除）';
+    } else if (isExp) {
+      btn.className = 'btn primary xs';
+      btn.disabled = true;
+      btn.textContent = '实验性 · 暂不可用';
+    } else {
+      btn.className = 'btn primary xs';
+      btn.textContent = '一键下载';
+      btn.addEventListener('click', () => startModelDownload({ presetId: p.id }));
+    }
+    row.append(info, btn);
+    presetsEl.appendChild(row);
+  }
+
+  const targetsEl = $('modelTargetsList');
+  targetsEl.innerHTML = '';
+  for (const tg of (data.targets || [])) {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:9px 12px;';
+    const head = document.createElement('div');
+    head.className = 'eng-row';
+    const title = document.createElement('span');
+    title.style.cssText = 'font-size:12.5px;font-weight:700;';
+    title.textContent = `${tg.label}（${(tg.files || []).length} 个文件）`;
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'btn xs';
+    openBtn.textContent = '打开目录';
+    openBtn.addEventListener('click', () => {
+      fetch('/api/models/open-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: tg.id }),
+      }).catch(() => {});
+    });
+    head.append(title, openBtn);
+    wrap.appendChild(head);
+
+    if (!tg.files || !tg.files.length) {
+      const empty = document.createElement('div');
+      empty.className = 'eng-desc';
+      empty.style.marginTop = '4px';
+      empty.textContent = '目录为空';
+      wrap.appendChild(empty);
+    } else {
+      for (const f of tg.files) {
+        const fr = document.createElement('div');
+        fr.className = 'mm-file-row';
+        const fn = document.createElement('span');
+        fn.className = 'mm-file-name';
+        fn.textContent = `${f.name} (${fmtSize(f.size)})`;
+        const db = document.createElement('button');
+        db.type = 'button';
+        db.className = 'btn xs';
+        db.textContent = '删除';
+        db.addEventListener('click', async () => {
+          await fetch('/api/models/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target: tg.id, filename: f.name }),
+          });
+          lastEngineCfgSig = '';
+          fetchModelsState();
+          fetchStatus();
+        });
+        fr.append(fn, db);
+        wrap.appendChild(fr);
+      }
+    }
+    targetsEl.appendChild(wrap);
+  }
+  if (data.download) updateDownloadProgress(data.download);
+};
+
+const fetchModelsState = async () => {
+  try {
+    const res = await fetch('/api/models?_=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) return;
+    renderModelsState(await res.json());
+  } catch (_) {}
+};
+
+const startModelDownload = async (payload) => {
+  try {
+    const res = await fetch('/api/models/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      updateDownloadProgress({ status: 'error', error: data.error || ('HTTP ' + res.status) });
+      return;
+    }
+    updateDownloadProgress(data.download);
+  } catch (e) {
+    updateDownloadProgress({ status: 'error', error: e.message });
+  }
+};
+
+const openModelManage = () => {
+  fetchModelsState();
+  $('modelManageModal').classList.add('open');
+};
+
+const closeModelManage = () => {
+  $('modelManageModal').classList.remove('open');
+};
+
+const renderEngineConfig = (data) => {
+  const cfg = data.engineConfig;
+  const engines = data.engines || {};
+  const sep = data.vocalSeparator || {};
+  if (!cfg) return;
+  latestEnginesMap = engines;
+  latestVocalStatus = sep;
+  const sig = JSON.stringify({ cfg, models: sep.models || [], r: Object.keys(engines).map((k) => [k, engines[k].ready]) });
+  if (sig === lastEngineCfgSig) return;
+  lastEngineCfgSig = sig;
+
+  document.querySelectorAll('#engineModePills .eng-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.engine === cfg.engine);
+  });
+  $('primaryEngineSelect').value = cfg.primarySingingEngine || 'hubertfa';
+  $('fallbackEngineSelect').value = cfg.fallbackEngine || 'sherpa';
+  $('vocalSepToggle').checked = Boolean(cfg.vocalSeparation);
+  if ($('portInput') && document.activeElement !== $('portInput')) {
+    $('portInput').value = String(data.configuredPort || cfg.port || data.port || 19764);
+  }
+  if ($('portMetaText') && data.port) {
+    const cfgP = Number(data.configuredPort || cfg.port || data.port);
+    $('portMetaText').textContent = cfgP !== Number(data.port)
+      ? `当前运行于 ${data.port}，已保存目标端口 ${cfgP}（重启后生效）`
+      : '修改端口后请同步更新插件「高级设置 → 服务地址」';
+  }
+
+  const sel = $('vocalModelSelect');
+  const models = sep.models || [];
+  sel.innerHTML = '';
+  if (!models.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '未检测到 .onnx 模型';
+    sel.appendChild(opt);
+    $('vocalStatusText').textContent = '不限语种 · 对齐前去除伴奏提取人声（适合摇滚/电音/重鼓点，CPU 耗时增加）';
+  } else {
+    for (const name of models) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      sel.appendChild(opt);
+    }
+    sel.value = sep.activeModel || models[0];
+    $('vocalStatusText').textContent = `不限语种 · 已检测到 ${models.length} 个分离模型（适合摇滚/电音/重鼓点）`;
+  }
+  if ($('modelGuideModal').classList.contains('open')) {
+    renderModelGuide();
+  }
+};
+
+const saveEngineConfig = async (patch) => {
+  try {
+    $('engineSaveMeta').textContent = '正在保存…';
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    lastEngineCfgSig = '';
+    renderEngineConfig(data);
+  if (data.modelDownload) updateDownloadProgress(data.modelDownload);
+    $('engineSaveMeta').textContent = '已保存并生效 ' + fmtNow();
+  } catch (e) {
+    $('engineSaveMeta').textContent = '保存失败：' + e.message;
+  }
+};
+
+document.querySelectorAll('#engineModePills .eng-btn').forEach((btn) => {
+  btn.addEventListener('click', () => saveEngineConfig({ engine: btn.dataset.engine }));
+});
+$('primaryEngineSelect').addEventListener('change', (e) => saveEngineConfig({ primarySingingEngine: e.target.value }));
+$('fallbackEngineSelect').addEventListener('change', (e) => saveEngineConfig({ fallbackEngine: e.target.value }));
+$('vocalSepToggle').addEventListener('change', (e) => saveEngineConfig({ vocalSeparation: e.target.checked }));
+$('vocalModelSelect').addEventListener('change', (e) => saveEngineConfig({ vocalModel: e.target.value }));
+$('savePortBtn').addEventListener('click', () => {
+  const port = parseInt($('portInput').value, 10);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    $('portMetaText').textContent = '端口范围须为 1024–65535';
+    return;
+  }
+  saveEngineConfig({ port }).then(() => {
+    $('portMetaText').textContent = `已保存目标端口 ${port}（重启后生效，请同步更新插件服务地址）`;
+  });
+});
+$('restartPortBtn').addEventListener('click', async () => {
+  const port = parseInt($('portInput').value, 10);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    $('portMetaText').textContent = '端口范围须为 1024–65535';
+    return;
+  }
+  const btn = $('restartPortBtn');
+  btn.disabled = true;
+  $('portMetaText').textContent = `正在重启到端口 ${port}…`;
+  try {
+    const res = await fetch('/api/restart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ port }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    const targetUrl = `http://127.0.0.1:${port}/`;
+    let attempts = 0;
+    const poll = setInterval(async () => {
+      attempts += 1;
+      try {
+        await fetch(`http://127.0.0.1:${port}/health`, { mode: 'no-cors', cache: 'no-store' });
+        clearInterval(poll);
+        window.location.href = targetUrl;
+      } catch (_) {}
+      if (attempts >= 25) {
+        clearInterval(poll);
+        btn.disabled = false;
+        $('portMetaText').textContent = `请手动打开 ${targetUrl}`;
+      }
+    }, 500);
+  } catch (e) {
+    btn.disabled = false;
+    $('portMetaText').textContent = '重启失败：' + e.message;
+  }
+});
+$('modelGuideBtn').addEventListener('click', () => openModelGuide(''));
+$('closeModelGuideBtn').addEventListener('click', closeModelGuide);
+$('modelGuideModal').addEventListener('click', (e) => {
+  if (e.target === $('modelGuideModal')) closeModelGuide();
+});
+$('modelManageBtn').addEventListener('click', openModelManage);
+$('closeModelManageBtn').addEventListener('click', closeModelManage);
+$('modelManageModal').addEventListener('click', (e) => {
+  if (e.target === $('modelManageModal')) closeModelManage();
+});
+$('refreshModelsBtn').addEventListener('click', fetchModelsState);
+$('openModelDirBtn').addEventListener('click', () => {
+  fetch('/api/models/open-dir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: $('importTargetSelect').value }),
+  }).catch(() => {});
+});
+$('cancelDlBtn').addEventListener('click', () => {
+  fetch('/api/models/download/cancel', { method: 'POST' })
+    .then((r) => r.json())
+    .then((d) => { if (d.download) updateDownloadProgress(d.download); })
+    .catch(() => {});
+});
+$('startCustomDlBtn').addEventListener('click', () => {
+  const url = ($('customDlUrl').value || '').trim();
+  if (!url) return;
+  startModelDownload({ target: $('customDlTarget').value, url });
+});
+$('startImportBtn').addEventListener('click', () => {
+  const input = $('importFileInput');
+  const file = input.files && input.files[0];
+  const box = $('uploadProgressBox');
+  const txt = $('uploadProgressText');
+  const fill = $('uploadProgressFill');
+  if (!file) {
+    box.classList.add('visible');
+    txt.textContent = '请先选择要导入的模型或压缩包文件';
+    fill.style.width = '0%';
+    return;
+  }
+  const target = $('importTargetSelect').value;
+  const btn = $('startImportBtn');
+  btn.disabled = true;
+  box.classList.add('visible');
+  fill.style.width = '0%';
+  txt.textContent = `正在导入 ${file.name} (0%)…`;
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', `/api/models/import?target=${encodeURIComponent(target)}&filename=${encodeURIComponent(file.name)}`);
+  xhr.upload.addEventListener('progress', (ev) => {
+    if (ev.lengthComputable) {
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      fill.style.width = pct + '%';
+      txt.textContent = `正在导入 ${file.name} (${pct}%)…`;
+    }
+  });
+  xhr.addEventListener('load', () => {
+    btn.disabled = false;
+    try {
+      const data = JSON.parse(xhr.responseText || '{}');
+      if (xhr.status >= 200 && xhr.status < 300) {
+        fill.style.width = '100%';
+        txt.textContent = `✓ 导入成功：${(data.files || []).join(', ')}`;
+        input.value = '';
+        lastEngineCfgSig = '';
+        fetchModelsState();
+        fetchStatus();
+      } else {
+        txt.textContent = `导入失败：${data.error || ('HTTP ' + xhr.status)}`;
+      }
+    } catch (_) {
+      txt.textContent = '导入失败：响应异常';
+    }
+  });
+  xhr.addEventListener('error', () => {
+    btn.disabled = false;
+    txt.textContent = '导入失败：网络错误';
+  });
+  xhr.send(file);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if ($('modelGuideModal').classList.contains('open')) closeModelGuide();
+    if ($('modelManageModal').classList.contains('open')) closeModelManage();
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && polling) fetchStatus();
+});
+
+updateFollowBtn();
+fetchStatus();
+setInterval(() => { if (polling && !document.hidden) fetchStatus(); }, 2000);
+setInterval(updateUptimeTick, 1000);
+</script>
+</body>
+</html>

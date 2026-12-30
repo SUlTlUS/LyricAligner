@@ -1,0 +1,39 @@
+THIRD-PARTY NOTICES
+===================
+
+LyricAligner plugin and local server code are licensed under the MIT License
+(see LICENSE). This distribution does NOT bundle any pretrained model weights
+or FFmpeg binaries.
+
+1. Vendored / Derived Code
+--------------------------
+- wolfgitpr/HubertFA (Apache License 2.0)
+  Repository: https://github.com/wolfgitpr/HubertFA
+  Files derived or vendored under server/:
+    - server/hfa_tools/align_word.py
+    - server/hfa_tools/g2p.py
+    - server/hfa_tools/decoder.py (plot helper import made optional)
+    - server/align_runtime.py (lazy-loading runtime wrapper)
+
+2. Core Runtime Dependencies (declared in server/requirements.txt)
+-----------------------------------------------------------------
+- NumPy — BSD-3-Clause License (https://numpy.org/)
+- SciPy — BSD-3-Clause License (https://scipy.org/)
+- ONNX Runtime — MIT License (https://onnxruntime.ai/)
+- pypinyin — MIT License (https://github.com/mozillazg/python-pypinyin)
+
+3. Optional Dependencies & External Tools
+-----------------------------------------
+- SudachiPy / sudachidict-core — Apache License 2.0
+  https://github.com/WorksApplications/SudachiPy
+- Pillow — HPND License (optional, icon maintenance)
+- FFmpeg — LGPL / GPL (invoked externally from system PATH only for local
+  audio files; online playback does not require FFmpeg)
+
+4. Optional External Model Ecosystems (no weights bundled)
+----------------------------------------------------------
+- HubertFA — Apache License 2.0 (https://github.com/wolfgitpr/HubertFA)
+- UVR / MDX-Net — MIT License (https://github.com/Anjok07/ultimatevocalremovergui)
+- SOFA (experimental) — see upstream repository (https://github.com/qiuqiao/SOFA)
+- Sherpa-ONNX (experimental) — Apache License 2.0 (https://github.com/k2-fsa/sherpa-onnx)
+- WhisperX (planned) — BSD-2-Clause License (https://github.com/m-bain/whisperX)

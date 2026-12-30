@@ -1,0 +1,1206 @@
+"""Loopback only. Run with the adjacent HubertFA Python environment."""
+import argparse
+import importlib.metadata as importlib_metadata
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+import urllib.request
+import webbrowser
+
+IS_FROZEN = bool(getattr(sys, 'frozen', False))
+RESOURCE_DIR = Path(sys._MEIPASS) if IS_FROZEN else Path(__file__).resolve().parent
+APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+SERVER_DIR = RESOURCE_DIR
+if str(RESOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(RESOURCE_DIR))
+
+
+def _resolve_data_dir():
+    env_dir = os.environ.get('LYRIC_ALIGNER_DATA_DIR', '').strip()
+    if env_dir:
+        d = Path(env_dir).expanduser()
+    elif IS_FROZEN:
+        d = APP_DIR / 'data'
+    else:
+        sibling = Path(__file__).resolve().parents[2] / 'HubertFA'
+        d = sibling if sibling.is_dir() else (APP_DIR / 'data')
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+ROOT = _resolve_data_dir()
+import align_runtime as _align_mod
+_align_mod.init_root(ROOT)
+from align_runtime import align, np, predict_line
+from engines import EngineManager
+from model_manager import ModelManager
+from scipy.signal import resample_poly
+
+VERSION_MANIFEST_PATH = (
+    (RESOURCE_DIR / 'version.json')
+    if (RESOURCE_DIR / 'version.json').is_file()
+    else (APP_DIR.parent / 'version.json')
+)
+
+
+def _load_version_manifest():
+    defaults = {
+        'pluginVersion': '0.3.0',
+        'serverVersion': '0.3.0',
+        'apiVersion': 1,
+        'minServerVersion': '0.3.0',
+        'minPluginVersion': '0.3.0',
+        'minApiVersion': 1,
+        'maxApiVersion': 1,
+        'pythonReq': '>=3.10,<3.13',
+    }
+    try:
+        if VERSION_MANIFEST_PATH.is_file():
+            raw = json.loads(VERSION_MANIFEST_PATH.read_text('utf-8'))
+            if isinstance(raw, dict):
+                defaults.update(raw)
+    except Exception:
+        pass
+    return defaults
+
+
+_VERSION_MANIFEST = _load_version_manifest()
+SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.3.0')).strip() or '0.3.0'
+PLUGIN_VERSION = SERVER_VERSION
+API_VERSION = int(_VERSION_MANIFEST.get('apiVersion', 1) or 1)
+MIN_PLUGIN_VERSION = str(_VERSION_MANIFEST.get('minPluginVersion', '0.3.0')).strip() or '0.3.0'
+MIN_API_VERSION = int(_VERSION_MANIFEST.get('minApiVersion', API_VERSION) or API_VERSION)
+MAX_API_VERSION = int(_VERSION_MANIFEST.get('maxApiVersion', API_VERSION) or API_VERSION)
+PYTHON_REQ = str(_VERSION_MANIFEST.get('pythonReq', '>=3.10,<3.13')).strip() or '>=3.10,<3.13'
+ALIGN_VERSION = str(getattr(_align_mod, 'ALIGN_VERSION', '1'))
+TOKEN = secrets.token_hex(32)
+DEFAULT_PORT = 19764
+SUPPORTED_LANGS = ('zh', 'ja', 'en', 'ko', 'fr', 'auto')
+ALIGNABLE_TEXT_RE = re.compile(r'[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318fA-Za-z\u00C0-\u024F]')
+UI_PATH = RESOURCE_DIR / 'ui.html'
+ICON_PATH = RESOURCE_DIR / 'tray.ico'
+engine_manager = EngineManager(ROOT, _align_mod)
+model_manager = ModelManager(ROOT)
+
+
+def _parse_valid_port(val):
+    try:
+        p = int(val)
+        return p if 1024 <= p <= 65535 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_startup_port(cli_port=None):
+    for candidate in (cli_port, os.environ.get('LYRIC_ALIGNER_PORT'), engine_manager.get_config().get('port')):
+        p = _parse_valid_port(candidate)
+        if p is not None:
+            return p
+    return DEFAULT_PORT
+
+
+PORT = _resolve_startup_port()
+_ACTIVE_SERVER = None
+_ACTIVE_TRAY_HWND = None
+_ACTIVE_NO_TRAY = False
+
+
+def _trigger_restart(target_port):
+    def _do():
+        time.sleep(0.35)
+        if IS_FROZEN:
+            cmd = [sys.executable, '--port', str(target_port)]
+        else:
+            cmd = [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), '--port', str(target_port)]
+        if _ACTIVE_NO_TRAY:
+            cmd.append('--no-tray')
+        flags = 0
+        if sys.platform == 'win32':
+            flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(APP_DIR),
+                creationflags=flags,
+                close_fds=True,
+            )
+        except Exception:
+            pass
+        if _ACTIVE_TRAY_HWND and sys.platform == 'win32':
+            try:
+                import ctypes
+                ctypes.windll.user32.PostMessageW(_ACTIVE_TRAY_HWND, 0x0010, 0, 0)  # WM_CLOSE
+                return
+            except Exception:
+                pass
+        if _ACTIVE_SERVER is not None:
+            try:
+                _ACTIVE_SERVER.shutdown()
+            except Exception:
+                pass
+
+    threading.Thread(target=_do, daemon=True).start()
+SONG_CACHE_PATH = ROOT / 'song_cache.json'
+MAX_SONG_CACHES = 200
+STARTED_AT = time.time()
+
+_STATS_LOCK = threading.Lock()
+_INFER_LOCK = threading.Lock()
+_STATS = {
+    'pcmCount': 0,
+    'lineCount': 0,
+    'predictCount': 0,
+    'errorCount': 0,
+}
+_LATENCIES = deque(maxlen=50)
+_RECENT_LOGS = deque(maxlen=30)
+_SONG_CACHES = OrderedDict()
+_CLIENT_INFO = None
+
+
+def _parse_semver(ver):
+    s = str(ver or '').strip().lstrip('vV')
+    if not s:
+        return None
+    s = s.split('-', 1)[0].split('+', 1)[0]
+    parts = s.split('.')
+    if not all(p.isdigit() for p in parts[:3]) or not parts[0]:
+        return None
+    nums = [int(p) for p in parts[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _compare_semver(a, b):
+    pa = _parse_semver(a)
+    pb = _parse_semver(b)
+    if pa is None or pb is None:
+        return 0
+    return (pa > pb) - (pa < pb)
+
+
+def _parse_int_or_none(val):
+    if val is None or str(val).strip() == '':
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _check_plugin_compat(plugin_version, api_version):
+    pv = _sanitize_meta_str(plugin_version, 32)
+    av = _parse_int_or_none(api_version)
+    if av is not None:
+        if av < MIN_API_VERSION:
+            return {
+                'compatible': False,
+                'level': 'incompatible',
+                'reason': f'插件 API v{av} 过旧，服务端支持 v{MIN_API_VERSION}–v{MAX_API_VERSION}，请升级插件',
+            }
+        if av > MAX_API_VERSION:
+            return {
+                'compatible': False,
+                'level': 'incompatible',
+                'reason': f'插件 API v{av} 过新，服务端支持 v{MIN_API_VERSION}–v{MAX_API_VERSION}，请升级服务端',
+            }
+    if pv and _parse_semver(pv) is not None and _compare_semver(pv, MIN_PLUGIN_VERSION) < 0:
+        return {
+            'compatible': False,
+            'level': 'incompatible',
+            'reason': f'插件版本 v{pv} 过旧，服务端要求 >= v{MIN_PLUGIN_VERSION}，请升级插件',
+        }
+    if not pv and av is None:
+        return {
+            'compatible': True,
+            'level': 'warn',
+            'reason': '未提供插件版本信息',
+        }
+    return {'compatible': True, 'level': 'ok', 'reason': ''}
+
+
+def _record_client_info(plugin_version, api_version):
+    global _CLIENT_INFO
+    pv = _sanitize_meta_str(plugin_version, 32)
+    av = _parse_int_or_none(api_version)
+    if not pv and av is None:
+        return
+    compat = _check_plugin_compat(pv, av)
+    with _STATS_LOCK:
+        _CLIENT_INFO = {
+            'pluginVersion': pv or 'unknown',
+            'apiVersion': av,
+            'compatible': compat['compatible'],
+            'level': compat['level'],
+            'reason': compat['reason'],
+            'lastSeen': time.strftime('%H:%M:%S'),
+            'lastSeenTs': int(time.time()),
+        }
+
+
+def _dependency_checks():
+    py_ver = f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'
+    py_ok = (3, 10) <= sys.version_info[:2] < (3, 13)
+    specs = [
+        ('numpy', '>=1.24,<2.0', False),
+        ('scipy', '>=1.11,<2.0', False),
+        ('onnxruntime', '>=1.17,<2.0', False),
+        ('pypinyin', '>=0.49,<1.0', False),
+        ('sudachipy', '>=0.6.8', True),
+    ]
+    packages = []
+    core_ok = True
+    for name, req, optional in specs:
+        installed = ''
+        ok = False
+        try:
+            installed = importlib_metadata.version(name)
+            ok = True
+        except importlib_metadata.PackageNotFoundError:
+            ok = optional
+        except Exception:
+            ok = optional
+        if not optional and not ok:
+            core_ok = False
+        packages.append({
+            'name': name,
+            'installed': installed,
+            'required': req,
+            'ok': ok,
+            'optional': optional,
+        })
+    return {
+        'pythonVersion': py_ver,
+        'pythonReq': PYTHON_REQ,
+        'pythonOk': py_ok,
+        'coreOk': core_ok,
+        'packages': packages,
+    }
+
+
+def _sanitize_meta_str(value, max_len=120):
+    text = re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value or '')).strip()
+    return text[:max_len]
+
+
+def _normalize_tokens(result):
+    tokens = []
+    if isinstance(result, list):
+        for t in result:
+            if isinstance(t, dict) and 'start_ms' in t and 'end_ms' in t:
+                tokens.append({
+                    'text': str(t.get('text', '')),
+                    'start_ms': int(t['start_ms']),
+                    'end_ms': int(t['end_ms']),
+                    'start_char': int(t.get('start_char', 0)),
+                    'end_char': int(t.get('end_char', 0)),
+                })
+    return tokens
+
+
+def _load_song_caches():
+    try:
+        if not SONG_CACHE_PATH.is_file():
+            return
+        raw = json.loads(SONG_CACHE_PATH.read_text('utf-8'))
+        if not isinstance(raw, list):
+            return
+        for entry in raw[:MAX_SONG_CACHES]:
+            if not isinstance(entry, dict):
+                continue
+            key = _sanitize_meta_str(entry.get('songKey', ''), 160)
+            if not key or not isinstance(entry.get('lines'), list):
+                continue
+            _SONG_CACHES[key] = entry
+    except Exception:
+        pass
+
+
+def _save_song_caches_locked():
+    try:
+        tmp = SONG_CACHE_PATH.with_suffix('.tmp')
+        tmp.write_text(
+            json.dumps(list(_SONG_CACHES.values()), ensure_ascii=False, separators=(',', ':')),
+            'utf-8',
+        )
+        os.replace(tmp, SONG_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _derive_song_meta(job, streaming, lang):
+    raw_id = _sanitize_meta_str(job.get('songId', ''), 64)
+    raw_name = _sanitize_meta_str(job.get('songName', ''), 120)
+    raw_artist = _sanitize_meta_str(job.get('artist', ''), 120)
+    raw_total = job.get('totalLines')
+    total_lines = int(raw_total) if isinstance(raw_total, int) and raw_total >= 0 else 0
+    if streaming:
+        mode = 'online'
+        song_id = raw_id or 'unknown'
+        song_key = f'online:{song_id}'
+        song_name = raw_name or (f'歌曲 {raw_id}' if raw_id else '未命名在线歌曲')
+    else:
+        mode = 'local'
+        path = str(job.get('path', ''))
+        stem = _sanitize_meta_str(Path(path).stem, 120) if path else ''
+        song_id = raw_id or stem or 'local'
+        song_key = f'local:{song_id}'
+        song_name = raw_name or stem or '未命名本地歌曲'
+    return {
+        'songKey': song_key,
+        'songId': song_id,
+        'songName': song_name,
+        'artist': raw_artist,
+        'mode': mode,
+        'lang': lang or 'auto',
+        'totalLines': total_lines,
+    }
+
+
+def _record_song_line(meta, line_entry):
+    key = meta['songKey']
+    tokens = line_entry.get('tokens') or []
+    if not tokens:
+        return
+    with _STATS_LOCK:
+        now_ts = int(time.time())
+        now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+        entry = _SONG_CACHES.get(key)
+        if entry is None:
+            entry = {
+                'songKey': key,
+                'songId': meta['songId'],
+                'songName': meta['songName'],
+                'artist': meta['artist'],
+                'mode': meta['mode'],
+                'lang': meta['lang'],
+                'alignVersion': ALIGN_VERSION,
+                'totalLines': meta['totalLines'],
+                'updatedAt': now_str,
+                'updatedTs': now_ts,
+                'lines': [],
+            }
+            _SONG_CACHES[key] = entry
+        else:
+            if meta['songName'] and (not entry.get('songName') or entry['songName'].startswith('歌曲 ')):
+                entry['songName'] = meta['songName']
+            if meta['artist'] and not entry.get('artist'):
+                entry['artist'] = meta['artist']
+            if meta['totalLines'] > int(entry.get('totalLines', 0)):
+                entry['totalLines'] = meta['totalLines']
+            entry['lang'] = meta['lang'] or entry.get('lang', 'auto')
+            entry['alignVersion'] = ALIGN_VERSION
+            entry['updatedAt'] = now_str
+            entry['updatedTs'] = now_ts
+        lines = entry['lines']
+        line_idx = int(line_entry.get('idx', -1))
+        line_start = int(line_entry.get('start', 0))
+        line_text = str(line_entry.get('text', '')).strip()
+        replaced = False
+        for i, existing in enumerate(lines):
+            if (line_idx >= 0 and int(existing.get('idx', -2)) == line_idx) or (
+                int(existing.get('start', -1)) == line_start and str(existing.get('text', '')).strip() == line_text
+            ):
+                lines[i] = line_entry
+                replaced = True
+                break
+        if not replaced:
+            lines.append(line_entry)
+        lines.sort(key=lambda l: (int(l.get('idx', 0)), int(l.get('start', 0))))
+        if entry.get('totalLines', 0) < len(lines):
+            entry['totalLines'] = len(lines)
+        _SONG_CACHES.move_to_end(key, last=False)
+        while len(_SONG_CACHES) > MAX_SONG_CACHES:
+            _SONG_CACHES.popitem(last=True)
+        _save_song_caches_locked()
+
+
+def _upsert_song_cache_batch(meta, line_entries):
+    key = meta['songKey']
+    valid_lines = [l for l in line_entries if l.get('tokens')]
+    if not valid_lines:
+        return False
+    with _STATS_LOCK:
+        now_ts = int(time.time())
+        now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+        entry = _SONG_CACHES.get(key)
+        if entry is None:
+            entry = {
+                'songKey': key,
+                'songId': meta['songId'],
+                'songName': meta['songName'],
+                'artist': meta['artist'],
+                'mode': meta['mode'],
+                'lang': meta['lang'],
+                'alignVersion': ALIGN_VERSION,
+                'totalLines': max(meta['totalLines'], len(valid_lines)),
+                'updatedAt': now_str,
+                'updatedTs': now_ts,
+                'lines': [],
+            }
+            _SONG_CACHES[key] = entry
+        else:
+            if meta['songName']:
+                entry['songName'] = meta['songName']
+            if meta['artist']:
+                entry['artist'] = meta['artist']
+            entry['lang'] = meta['lang'] or entry.get('lang', 'auto')
+            entry['alignVersion'] = ALIGN_VERSION
+            entry['totalLines'] = max(int(entry.get('totalLines', 0)), meta['totalLines'], len(valid_lines))
+            entry['updatedAt'] = now_str
+            entry['updatedTs'] = now_ts
+        merged = {}
+        for existing in entry['lines']:
+            merged[(int(existing.get('idx', -1)), int(existing.get('start', 0)))] = existing
+        for new_line in valid_lines:
+            merged[(int(new_line.get('idx', -1)), int(new_line.get('start', 0)))] = new_line
+        entry['lines'] = sorted(merged.values(), key=lambda l: (int(l.get('idx', 0)), int(l.get('start', 0))))
+        entry['totalLines'] = max(entry['totalLines'], len(entry['lines']))
+        _SONG_CACHES.move_to_end(key, last=False)
+        while len(_SONG_CACHES) > MAX_SONG_CACHES:
+            _SONG_CACHES.popitem(last=True)
+        _save_song_caches_locked()
+    return True
+
+
+def _song_cache_summaries_locked():
+    out = []
+    for entry in _SONG_CACHES.values():
+        lines = entry.get('lines') or []
+        token_count = sum(len(l.get('tokens') or []) for l in lines)
+        out.append({
+            'songKey': entry['songKey'],
+            'songId': entry.get('songId', ''),
+            'songName': entry.get('songName', '未命名歌曲'),
+            'artist': entry.get('artist', ''),
+            'mode': entry.get('mode', 'online'),
+            'lang': entry.get('lang', 'auto'),
+            'alignVersion': entry.get('alignVersion', ALIGN_VERSION),
+            'alignedLines': len(lines),
+            'totalLines': max(int(entry.get('totalLines', 0)), len(lines)),
+            'tokenCount': token_count,
+            'updatedAt': entry.get('updatedAt', ''),
+        })
+    return out
+
+
+_load_song_caches()
+_LATEST_PREDICT = {
+    'id': 0,
+    'time': '',
+    'lang': 'auto',
+    'totalLines': 0,
+    'elapsedMs': 0.0,
+    'activeIdx': 0,
+    'lines': [],
+}
+
+
+def _set_latest_predict(lang, lines_data, elapsed_ms):
+    with _STATS_LOCK:
+        _LATEST_PREDICT['id'] += 1
+        _LATEST_PREDICT['time'] = time.strftime('%H:%M:%S')
+        _LATEST_PREDICT['lang'] = lang or 'auto'
+        _LATEST_PREDICT['totalLines'] = len(lines_data)
+        _LATEST_PREDICT['elapsedMs'] = round(float(elapsed_ms), 2)
+        _LATEST_PREDICT['activeIdx'] = 0
+        _LATEST_PREDICT['lines'] = list(lines_data)
+
+
+def _sync_active_predict_line(start, text, result=None, lang='auto', elapsed_ms=0.0):
+    target_text = str(text or '').strip()
+    if not target_text:
+        return
+    target_start = int(start)
+    tokens = []
+    if isinstance(result, list):
+        for t in result:
+            if isinstance(t, dict) and 'start_ms' in t and 'end_ms' in t:
+                tokens.append({
+                    'text': str(t.get('text', '')),
+                    'start_ms': int(t['start_ms']),
+                    'end_ms': int(t['end_ms']),
+                    'start_char': int(t.get('start_char', 0)),
+                    'end_char': int(t.get('end_char', 0)),
+                })
+    with _STATS_LOCK:
+        lines = _LATEST_PREDICT['lines']
+        best_i = None
+        best_dist = None
+        for i, line in enumerate(lines):
+            if str(line.get('text', '')).strip() == target_text:
+                dist = abs(int(line.get('start', 0)) - target_start)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_i = i
+        if best_i is not None:
+            _LATEST_PREDICT['activeIdx'] = best_i
+            if tokens:
+                lines[best_i]['tokens'] = tokens
+                _LATEST_PREDICT['time'] = time.strftime('%H:%M:%S')
+                _LATEST_PREDICT['elapsedMs'] = round(float(elapsed_ms), 2)
+        elif tokens:
+            entry_length = max(1, tokens[-1]['end_ms'] - target_start)
+            lines.append({
+                'idx': len(lines),
+                'start': target_start,
+                'length': entry_length,
+                'text': target_text,
+                'tokens': tokens,
+            })
+            if len(lines) > 120:
+                del lines[0]
+            _LATEST_PREDICT['id'] += 1
+            _LATEST_PREDICT['time'] = time.strftime('%H:%M:%S')
+            _LATEST_PREDICT['lang'] = lang or 'auto'
+            _LATEST_PREDICT['totalLines'] = len(lines)
+            _LATEST_PREDICT['elapsedMs'] = round(float(elapsed_ms), 2)
+            _LATEST_PREDICT['activeIdx'] = len(lines) - 1
+
+
+def _record_event(endpoint, lang, text, token_count, elapsed_ms, status, engine='', vocal_sep=False):
+    preview = str(text or '').replace('\n', ' ').strip()
+    if len(preview) > 36:
+        preview = preview[:36] + '…'
+    with _STATS_LOCK:
+        if status == 200:
+            if endpoint == '/pcm':
+                _STATS['pcmCount'] += 1
+                _LATENCIES.append(elapsed_ms)
+            elif endpoint == '/line':
+                _STATS['lineCount'] += 1
+                _LATENCIES.append(elapsed_ms)
+            elif endpoint == '/predict':
+                _STATS['predictCount'] += 1
+        else:
+            _STATS['errorCount'] += 1
+        _RECENT_LOGS.appendleft({
+            'time': time.strftime('%H:%M:%S'),
+            'endpoint': endpoint,
+            'lang': lang or '-',
+            'text': preview,
+            'tokens': int(token_count),
+            'ms': round(float(elapsed_ms), 1),
+            'status': int(status),
+            'engine': engine or '',
+            'vocalSep': bool(vocal_sep),
+        })
+
+
+def _env_checks(dep_info=None):
+    if dep_info is None:
+        dep_info = _dependency_checks()
+    _align_mod.ensure_loaded(load_session=False)
+    dicts = getattr(_align_mod, 'DICTS', {}) or {}
+    loaded_langs = sorted([k for k, v in dicts.items() if v])
+    model_path = ROOT / '1218_hfa_model_new_dict' / 'model.onnx'
+    key_path = ROOT / 'rnp.key'
+    ffmpeg_path = shutil.which('ffmpeg')
+    has_sudachi = getattr(_align_mod, '_JA_TOKENIZER', None) is not None
+    eng_status = engine_manager.status()
+    sep = eng_status['vocalSeparator']
+    dep_parts = [f"Python {dep_info['pythonVersion']}"]
+    for pkg in dep_info['packages']:
+        if not pkg['optional']:
+            dep_parts.append(f"{pkg['name']} {pkg['installed'] or '缺失'}")
+    deps_ok = bool(dep_info['pythonOk'] and dep_info['coreOk'])
+    return [
+        {'id': 'ffmpeg', 'label': 'FFmpeg', 'ok': bool(ffmpeg_path), 'detail': ffmpeg_path or '仅本地文件对齐需要（在线播放无需 FFmpeg）'},
+        {'id': 'deps', 'label': 'Python 依赖', 'ok': deps_ok, 'detail': ' · '.join(dep_parts)},
+        {'id': 'model', 'label': 'HubertFA', 'ok': model_path.is_file(), 'detail': model_path.name if model_path.is_file() else '缺失（请从官方下载）'},
+        {'id': 'dicts', 'label': '三语词典', 'ok': len(loaded_langs) >= 3, 'detail': ' / '.join(loaded_langs) if loaded_langs else '未加载'},
+        {'id': 'sudachi', 'label': 'SudachiPy', 'ok': has_sudachi, 'detail': '已启用日文汉字拆分' if has_sudachi else '未安装（仅假名）'},
+        {'id': 'vocal', 'label': '人声分离', 'ok': bool(sep['ready']), 'detail': sep['activeModel'] if sep['ready'] else f"将 ONNX 模型放入 {sep['modelsDir']}"},
+        {'id': 'key', 'label': '通信密钥', 'ok': key_path.is_file(), 'detail': '已生成（可选增强）' if key_path.is_file() else '未生成'},
+    ]
+
+
+def _status_payload():
+    _align_mod.ensure_loaded(load_session=False)
+    cache_info = infer.cache_info()
+    dep_info = _dependency_checks()
+    with _STATS_LOCK:
+        stats = dict(_STATS)
+        avg_ms = round(sum(_LATENCIES) / len(_LATENCIES), 1) if _LATENCIES else 0.0
+        logs = list(_RECENT_LOGS)
+        connected_plugin = dict(_CLIENT_INFO) if _CLIENT_INFO else None
+        if _LATEST_PREDICT['id'] == 0:
+            latest_predict = None
+        else:
+            lp_lines = _LATEST_PREDICT['lines']
+            active_idx = _LATEST_PREDICT['activeIdx']
+            if not (0 <= active_idx < len(lp_lines)):
+                active_idx = 0
+            latest_predict = {
+                'id': _LATEST_PREDICT['id'],
+                'time': _LATEST_PREDICT['time'],
+                'lang': _LATEST_PREDICT['lang'],
+                'totalLines': _LATEST_PREDICT['totalLines'],
+                'elapsedMs': _LATEST_PREDICT['elapsedMs'],
+                'activeIdx': active_idx,
+                'activeLine': lp_lines[active_idx] if lp_lines else None,
+            }
+        summaries = _song_cache_summaries_locked()
+    eng_status = engine_manager.status()
+    return {
+        'ok': True,
+        'version': SERVER_VERSION,
+        'serverVersion': SERVER_VERSION,
+        'apiVersion': API_VERSION,
+        'minPluginVersion': MIN_PLUGIN_VERSION,
+        'alignVersion': ALIGN_VERSION,
+        'pid': os.getpid(),
+        'port': PORT,
+        'configuredPort': int(eng_status['engineConfig'].get('port', PORT)),
+        'endpoint': f'http://127.0.0.1:{PORT}/line',
+        'uptimeSec': int(max(0, time.time() - STARTED_AT)),
+        'languages': sorted(list((getattr(_align_mod, 'DICTS', {}) or {}).keys())),
+        'checks': _env_checks(dep_info),
+        'dependencies': dep_info,
+        'connectedPlugin': connected_plugin,
+        'stats': {
+            **stats,
+            'avgInferMs': avg_ms,
+            'cacheHits': cache_info.hits,
+            'cacheMisses': cache_info.misses,
+            'cacheSize': cache_info.currsize,
+            'cacheMax': cache_info.maxsize,
+        },
+        'recentLogs': logs,
+        'latestPredict': latest_predict,
+        'songCaches': summaries,
+        'songCacheCount': len(summaries),
+        'songCacheLines': sum(s['alignedLines'] for s in summaries),
+        'modelDownload': model_manager.download_state(),
+        **eng_status,
+    }
+
+
+@lru_cache(maxsize=1500)
+def infer(path, modified, start, length, text, lang, engine_mode, vocal_sep, vocal_model, is_rap):
+    pcm = subprocess.check_output([
+        'ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file',
+        '-ss', str(start / 1000), '-i', path, '-t', str(length / 1000),
+        '-ac', '1', '-ar', '44100', '-f', 'f32le', '-'
+    ], timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+    wave = np.frombuffer(pcm, dtype='<f4')
+    if wave.size < 13230 or np.max(np.abs(wave)) < 0.001:
+        return [], 'hubertfa', False
+    with _INFER_LOCK:
+        return engine_manager.align_audio(wave, text, start, length, lang=lang, is_rap=is_rap)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _allowed_origin(self):
+        origin = self.headers.get('Origin', '')
+        if not origin:
+            return '*'
+        if origin.startswith('orpheus://') or origin == f'http://127.0.0.1:{PORT}':
+            return origin
+        return ''
+
+    def _is_valid_host(self):
+        return self.headers.get('Host') == f'127.0.0.1:{PORT}'
+
+    def _is_authorized(self):
+        if not self._is_valid_host():
+            return False
+        provided = self.headers.get('X-RNP-Key', '')
+        if provided and secrets.compare_digest(provided.encode(), TOKEN.encode()):
+            return True
+        origin = self.headers.get('Origin', '')
+        if origin.startswith('orpheus://'):
+            return True
+        return False
+
+    def _send_common_headers(self):
+        allow_origin = self._allowed_origin()
+        if allow_origin:
+            self.send_header('Access-Control-Allow-Origin', allow_origin)
+            if allow_origin != '*':
+                self.send_header('Vary', 'Origin')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-RNP-Key, X-LyricAligner-Plugin-Version, X-LyricAligner-Api-Version')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Expose-Headers', 'X-HubertFA-Align-Version, X-LyricAligner-Server-Version, X-LyricAligner-Api-Version, X-LyricAligner-Min-Plugin-Version')
+        self.send_header('Access-Control-Allow-Private-Network', 'true')
+        self.send_header('X-HubertFA-Align-Version', ALIGN_VERSION)
+        self.send_header('X-LyricAligner-Server-Version', SERVER_VERSION)
+        self.send_header('X-LyricAligner-Api-Version', str(API_VERSION))
+        self.send_header('X-LyricAligner-Min-Plugin-Version', MIN_PLUGIN_VERSION)
+
+    def reply(self, status, value):
+        data = json.dumps(value, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self._send_common_headers()
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def reply_html(self, status, html_bytes):
+        self.send_response(status)
+        self._send_common_headers()
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(html_bytes)))
+        self.end_headers()
+        self.wfile.write(html_bytes)
+
+    def do_OPTIONS(self):
+        self.reply(200, {})
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if not self._is_valid_host():
+            return self.reply(403, {'error': 'invalid host'})
+        if path in ('/', '/index.html'):
+            if UI_PATH.is_file():
+                return self.reply_html(200, UI_PATH.read_bytes())
+            return self.reply_html(404, b'<h1>ui.html not found</h1>')
+        if path == '/health':
+            qs = parse_qs(parsed.query)
+            pv = (qs.get('pluginVersion') or [''])[0] or self.headers.get('X-LyricAligner-Plugin-Version', '')
+            av = (qs.get('apiVersion') or [''])[0] or self.headers.get('X-LyricAligner-Api-Version', '')
+            if pv or av:
+                _record_client_info(pv, av)
+            return self.reply(200, {
+                'ok': True,
+                'version': SERVER_VERSION,
+                'serverVersion': SERVER_VERSION,
+                'apiVersion': API_VERSION,
+                'minPluginVersion': MIN_PLUGIN_VERSION,
+                'alignVersion': ALIGN_VERSION,
+                'capabilities': ['line', 'pcm', 'predict', 'songCache', 'config', 'vocalSeparation'],
+            })
+        if path == '/api/status':
+            return self.reply(200, _status_payload())
+        if path == '/api/config':
+            return self.reply(200, engine_manager.status())
+        if path == '/api/models':
+            return self.reply(200, model_manager.list_state())
+        if path == '/api/latest-predict':
+            with _STATS_LOCK:
+                snapshot = {
+                    'id': _LATEST_PREDICT['id'],
+                    'time': _LATEST_PREDICT['time'],
+                    'lang': _LATEST_PREDICT['lang'],
+                    'totalLines': _LATEST_PREDICT['totalLines'],
+                    'elapsedMs': _LATEST_PREDICT['elapsedMs'],
+                    'activeIdx': _LATEST_PREDICT['activeIdx'],
+                    'lines': list(_LATEST_PREDICT['lines']),
+                }
+            return self.reply(200, snapshot)
+        if path == '/api/song-cache':
+            qs = parse_qs(parsed.query)
+            key = (qs.get('key') or [''])[0]
+            if not key:
+                with _STATS_LOCK:
+                    return self.reply(200, {'songs': _song_cache_summaries_locked()})
+            with _STATS_LOCK:
+                entry = _SONG_CACHES.get(key)
+                if entry is None:
+                    return self.reply(404, {'error': 'not found'})
+                snapshot = dict(entry)
+                snapshot['lines'] = list(entry.get('lines') or [])
+            return self.reply(200, snapshot)
+        return self.reply(404, {'error': 'not found'})
+
+    def _is_same_origin_ui(self):
+        if not self._is_valid_host():
+            return False
+        origin = self.headers.get('Origin', '')
+        return (not origin) or origin == f'http://127.0.0.1:{PORT}'
+
+    def _capture_client_headers(self):
+        pv = self.headers.get('X-LyricAligner-Plugin-Version', '')
+        av = self.headers.get('X-LyricAligner-Api-Version', '')
+        if pv or av:
+            _record_client_info(pv, av)
+
+    def do_POST(self):
+        t0 = time.perf_counter()
+        parsed_post = urlparse(self.path)
+        post_path = parsed_post.path
+        if post_path in ('/line', '/pcm', '/predict', '/api/song-cache', '/api/config'):
+            self._capture_client_headers()
+        if post_path == '/api/models/import':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                qs = parse_qs(parsed_post.query)
+                target = (qs.get('target') or [''])[0]
+                filename = (qs.get('filename') or [''])[0]
+                size = int(self.headers.get('Content-Length') or 0)
+                self.connection.settimeout(120)
+                res = model_manager.import_stream(target, filename, self.rfile, size)
+                return self.reply(200, res)
+            except Exception as error:
+                return self.reply(422, {'error': str(error)[:160]})
+
+        if post_path == '/api/models/download':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 16384:
+                    raise ValueError('无效请求大小')
+                payload = json.loads(self.rfile.read(size))
+                state = model_manager.start_download(
+                    target=str(payload.get('target', '')),
+                    preset_id=str(payload.get('presetId', '')),
+                    url=str(payload.get('url', '')),
+                    filename=str(payload.get('filename', '')),
+                )
+                return self.reply(200, {'ok': True, 'download': state})
+            except Exception as error:
+                return self.reply(422, {'error': str(error)[:160]})
+
+        if post_path == '/api/models/download/cancel':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            return self.reply(200, {'ok': True, 'download': model_manager.cancel_download()})
+
+        if post_path == '/api/models/open-dir':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 4096:
+                    raise ValueError('无效请求大小')
+                payload = json.loads(self.rfile.read(size))
+                return self.reply(200, model_manager.open_dir(str(payload.get('target', ''))))
+            except Exception as error:
+                return self.reply(422, {'error': str(error)[:160]})
+
+        if post_path == '/api/models/delete':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 4096:
+                    raise ValueError('无效请求大小')
+                payload = json.loads(self.rfile.read(size))
+                return self.reply(200, model_manager.delete_file(str(payload.get('target', '')), str(payload.get('filename', ''))))
+            except FileNotFoundError:
+                return self.reply(404, {'error': '文件不存在'})
+            except Exception as error:
+                return self.reply(422, {'error': str(error)[:160]})
+
+        if post_path == '/api/restart':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(size)) if size > 0 else {}
+                target_port = PORT
+                if isinstance(payload, dict) and 'port' in payload:
+                    p = _parse_valid_port(payload['port'])
+                    if p is None:
+                        return self.reply(422, {'error': '端口范围须为 1024-65535'})
+                    target_port = p
+                    engine_manager.update_config({'port': p})
+                self.reply(200, {'ok': True, 'port': target_port, 'restarting': True})
+                _trigger_restart(target_port)
+                return
+            except Exception as error:
+                return self.reply(422, {'error': str(error)[:160]})
+
+        if self.path == '/api/config':
+            if not (self._is_same_origin_ui() or self._is_authorized()):
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 16384:
+                    raise ValueError()
+                payload = json.loads(self.rfile.read(size))
+                if isinstance(payload, dict) and 'port' in payload:
+                    if _parse_valid_port(payload['port']) is None:
+                        return self.reply(422, {'error': '端口范围须为 1024-65535'})
+                engine_manager.update_config(payload)
+                return self.reply(200, {'ok': True, **engine_manager.status()})
+            except Exception:
+                return self.reply(422, {'error': 'invalid config'})
+
+        if self.path == '/api/song-cache/delete':
+            if not self._is_same_origin_ui():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 16384:
+                    raise ValueError()
+                payload = json.loads(self.rfile.read(size))
+                with _STATS_LOCK:
+                    if payload.get('all'):
+                        _SONG_CACHES.clear()
+                    else:
+                        key = str(payload.get('songKey', ''))
+                        if key in _SONG_CACHES:
+                            del _SONG_CACHES[key]
+                    _save_song_caches_locked()
+                    remaining = len(_SONG_CACHES)
+                return self.reply(200, {'ok': True, 'remaining': remaining})
+            except Exception:
+                return self.reply(422, {'error': 'invalid input'})
+
+        if self.path == '/api/song-cache':
+            if not self._is_authorized():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 524288:
+                    raise ValueError()
+                body = self.rfile.read(size)
+                if len(body) != size:
+                    raise ValueError()
+                payload = json.loads(body)
+                mode = 'local' if payload.get('mode') == 'local' else 'online'
+                lang = payload.get('lang', 'auto')
+                if lang not in SUPPORTED_LANGS:
+                    lang = 'auto'
+                raw_id = _sanitize_meta_str(payload.get('songId', ''), 64)
+                if not raw_id:
+                    raise ValueError()
+                meta = {
+                    'songKey': f'{mode}:{raw_id}',
+                    'songId': raw_id,
+                    'songName': _sanitize_meta_str(payload.get('songName', ''), 120) or f'歌曲 {raw_id}',
+                    'artist': _sanitize_meta_str(payload.get('artist', ''), 120),
+                    'mode': mode,
+                    'lang': lang,
+                    'totalLines': int(payload.get('totalLines') or 0),
+                }
+                raw_lines = payload.get('lines')
+                if not isinstance(raw_lines, list) or not raw_lines:
+                    raise ValueError()
+                entries = []
+                for item in raw_lines[:300]:
+                    if not isinstance(item, dict):
+                        continue
+                    tokens = _normalize_tokens(item.get('tokens'))
+                    if not tokens:
+                        continue
+                    entries.append({
+                        'idx': int(item.get('idx', 0)),
+                        'start': int(item.get('start', 0)),
+                        'length': int(item.get('length', 0)),
+                        'text': _sanitize_meta_str(item.get('text', ''), 300),
+                        'tokens': tokens,
+                    })
+                _upsert_song_cache_batch(meta, entries)
+                return self.reply(200, {'ok': True, 'songKey': meta['songKey'], 'lines': len(entries)})
+            except Exception as error:
+                self.log_error('song-cache error: %s', type(error).__name__)
+                return self.reply(422, {'error': 'invalid input'})
+
+        if self.path not in ('/line', '/pcm', '/predict') or not self._is_authorized():
+            if self.path in ('/line', '/pcm', '/predict'):
+                _record_event(self.path, '-', f'403 {self.headers.get("Origin", "-")}', 0, (time.perf_counter() - t0) * 1000, 403)
+            return self.reply(403, {})
+        try:
+            size = int(self.headers['Content-Length'])
+            if self.path == '/predict':
+                if not 0 < size <= 131072:
+                    raise ValueError()
+                body = self.rfile.read(size)
+                if len(body) != size:
+                    raise ValueError()
+                payload = json.loads(body)
+                lang = payload.get('lang', 'zh')
+                items = payload.get('lines')
+                if lang not in ('zh', 'ja', 'en', 'auto') or not isinstance(items, list) or not 1 <= len(items) <= 300:
+                    raise ValueError()
+                out = []
+                live_lines = []
+                total_tokens = 0
+                for item in items:
+                    idx, start, length, text = (item[k] for k in ('idx', 'start', 'length', 'text'))
+                    if (type(idx) is not int or idx < 0
+                            or type(start) is not int or not 0 <= start <= 86400000
+                            or type(length) is not int or not 300 <= length <= 35000
+                            or not isinstance(text, str)
+                            or not 1 <= len(text) <= 300
+                            or re.search(r'[\x00-\x1f\x7f]', text)
+                            or not re.search(r'[\u3040-\u30ff\u3400-\u9fffA-Za-z]', text)):
+                        continue
+                    spans = predict_line(text, start, length, lang=lang)
+                    if spans:
+                        total_tokens += len(spans)
+                        out.append([idx, spans])
+                        live_lines.append({
+                            'idx': idx,
+                            'start': start,
+                            'length': length,
+                            'text': text,
+                            'tokens': spans,
+                        })
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                if live_lines:
+                    _set_latest_predict(lang, live_lines, elapsed_ms)
+                _record_event('/predict', lang, f'{len(out)} 行批量预测', total_tokens, elapsed_ms, 200)
+                return self.reply(200, out)
+
+            streaming = self.path == '/pcm'
+            if not 0 < size <= 16384 + (35000 * 96 if streaming else 0):
+                raise ValueError()
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError()
+            if streaming:
+                body, _, pcm = body.partition(b'\n')
+                if len(body) > 16384:
+                    raise ValueError()
+            job = json.loads(body)
+            start, length, text = (job[k] for k in ('start', 'length', 'text'))
+            lang = job.get('lang', 'zh')
+            is_rap = bool(job.get('isRap', False))
+            if (lang not in SUPPORTED_LANGS
+                    or not isinstance(text, str)
+                    or not 1 <= len(text) <= 300
+                    or re.search(r'[\x00-\x1f\x7f]', text)
+                    or not ALIGNABLE_TEXT_RE.search(text)
+                    or type(start) is not int or not 0 <= start <= 86400000
+                    or type(length) is not int or not 300 <= length <= 35000):
+                raise ValueError()
+            used_engine = 'hubertfa'
+            vocal_used = False
+            if streaming:
+                if len(pcm) != length * 96:
+                    raise ValueError()
+                samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768
+                if np.max(np.abs(samples)) < 0.001:
+                    result = []
+                else:
+                    with _INFER_LOCK:
+                        result, used_engine, vocal_used = engine_manager.align_audio(
+                            resample_poly(samples, 147, 160), text, start, length, lang=lang, is_rap=is_rap
+                        )
+            else:
+                path = job['path']
+                if not re.fullmatch(r'[a-zA-Z]:[\\/][^:]*\.(?:flac|mp3|wav|m4a|aac|ogg|opus|wma)', path, re.I):
+                    raise ValueError()
+                cfg = engine_manager.get_config()
+                result, used_engine, vocal_used = infer(
+                    path,
+                    os.stat(path).st_mtime_ns,
+                    start,
+                    length,
+                    text,
+                    lang,
+                    cfg['engine'] + ':' + cfg['primarySingingEngine'] + ':' + cfg['fallbackEngine'],
+                    bool(cfg['vocalSeparation']),
+                    cfg.get('vocalModel', ''),
+                    is_rap,
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            _sync_active_predict_line(start, text, result=result, lang=lang, elapsed_ms=elapsed_ms)
+            if result:
+                meta = _derive_song_meta(job, streaming, lang)
+                raw_line_idx = job.get('lineIdx')
+                line_idx = int(raw_line_idx) if isinstance(raw_line_idx, int) and raw_line_idx >= 0 else -1
+                _record_song_line(meta, {
+                    'idx': line_idx,
+                    'start': start,
+                    'length': length,
+                    'text': text,
+                    'tokens': _normalize_tokens(result),
+                })
+            _record_event(self.path, lang, text, len(result), elapsed_ms, 200, engine=used_engine, vocal_sep=vocal_used)
+        except Exception as error:
+            self.log_error('Skipped line: %s', type(error).__name__)
+            _record_event(self.path, '-', type(error).__name__, 0, (time.perf_counter() - t0) * 1000, 422)
+            return self.reply(422, [])
+        self.reply(200, result)
+
+    def log_message(self, format, *args):
+        # Keep stdout/stderr clean except errors.
+        return
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
+
+def _tray_status_text():
+    with _STATS_LOCK:
+        aligned = _STATS['pcmCount'] + _STATS['lineCount']
+    return f'运行中 · Align v{ALIGN_VERSION} · 已对齐 {aligned} 次'
+
+
+def _is_existing_server_running(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{int(port)}/health', timeout=0.6) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode('utf-8', errors='replace'))
+            return isinstance(data, dict) and data.get('ok') is True and 'alignVersion' in data
+    except Exception:
+        return False
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='LyricAligner local alignment server')
+    parser.add_argument('--no-tray', action='store_true', help='Disable Windows system tray icon')
+    parser.add_argument('--port', type=int, default=None, help='Port to bind on 127.0.0.1 (1024-65535)')
+    args = parser.parse_args()
+
+    PORT = _resolve_startup_port(args.port)
+    _ACTIVE_NO_TRAY = bool(args.no_tray)
+    use_tray = (sys.platform == 'win32') and (not args.no_tray)
+    if _is_existing_server_running(PORT):
+        if use_tray:
+            try:
+                webbrowser.open(f'http://127.0.0.1:{PORT}/')
+            except Exception:
+                pass
+        sys.exit(0)
+    with ThreadingHTTPServer(('127.0.0.1', PORT), Handler) as server:
+        _ACTIVE_SERVER = server
+        (ROOT / 'rnp.key').write_text(TOKEN, 'ascii')
+        if use_tray:
+            import tray
+            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
+            if not _align_mod.is_ready():
+                def _open_first_run():
+                    try:
+                        webbrowser.open(f'http://127.0.0.1:{PORT}/')
+                    except Exception:
+                        pass
+                threading.Timer(0.6, _open_first_run).start()
+            try:
+                def _on_hwnd(hwnd):
+                    global _ACTIVE_TRAY_HWND
+                    _ACTIVE_TRAY_HWND = hwnd
+
+                tray.run_tray(
+                    port=PORT,
+                    icon_path=ICON_PATH,
+                    log_path=ROOT / 'rnp.log',
+                    start_script=APP_DIR / 'start.ps1',
+                    get_status_text=_tray_status_text,
+                    on_hwnd_ready=_on_hwnd,
+                )
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.shutdown()
+                server_thread.join(timeout=3)
+        else:
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
