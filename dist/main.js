@@ -2240,15 +2240,123 @@
 		return { words, translations, romans };
 	};
 
+	const doWordIntervalsOverlap = (wordsA, wordsB, toleranceMs = 80) => {
+		for (const a of wordsA) {
+			const aStart = a.time;
+			const aEnd = a.time + a.duration;
+			for (const b of wordsB) {
+				const bStart = b.time;
+				const bEnd = b.time + b.duration;
+				const overlap = Math.min(aEnd, bEnd) - Math.max(aStart, bStart);
+				if (overlap > toleranceMs) return true;
+			}
+		}
+		return false;
+	};
+
+	const mergeChronologicalWords = (wordsA, wordsB) => {
+		const tagged = [
+			...wordsA.map((w, idx) => ({ ...w, src: 0, idx })),
+			...wordsB.map((w, idx) => ({ ...w, src: 1, idx })),
+		];
+		tagged.sort((a, b) => (a.time - b.time) || (a.src - b.src) || (a.idx - b.idx));
+		const merged = [];
+		for (let i = 0; i < tagged.length; i += 1) {
+			const cur = { time: tagged[i].time, duration: tagged[i].duration, word: tagged[i].word };
+			if (merged.length > 0) {
+				const prev = merged[merged.length - 1];
+				if (tagged[i].src !== tagged[i - 1].src && !/\s$/.test(prev.word) && !/^\s/.test(cur.word)) {
+					prev.word += ' ';
+				}
+			}
+			merged.push(cur);
+		}
+		if (merged.length > 0) {
+			merged[merged.length - 1].word = merged[merged.length - 1].word.replace(/\s+$/, '');
+		}
+		return merged;
+	};
+
+	const mergeUniqueTranslations = (listA, listB) => {
+		const out = [...listA];
+		const seen = new Set(listA.map((t) => `${t.lang || ''}\0${t.text}`));
+		for (const item of listB) {
+			const key = `${item.lang || ''}\0${item.text}`;
+			if (!seen.has(key)) {
+				seen.add(key);
+				out.push(item);
+			}
+		}
+		return out;
+	};
+
+	const mergeUniqueRomans = (listA, listB) => {
+		const out = [...listA];
+		const seen = new Set(listA);
+		for (const r of listB) {
+			if (!seen.has(r)) {
+				seen.add(r);
+				out.push(r);
+			}
+		}
+		return out;
+	};
+
+	const downgradeDuetParagraphs = (entries) => {
+		const result = [];
+		for (const entry of entries) {
+			if (result.length === 0) {
+				result.push({
+					...entry,
+					words: entry.words.map((w) => ({ ...w })),
+					translations: [...entry.translations],
+					romans: [...entry.romans],
+				});
+				continue;
+			}
+			const prev = result[result.length - 1];
+			const sameStart = Math.abs(entry.lineBegin - prev.lineBegin) <= 20;
+			const contained = entry.lineBegin >= prev.lineBegin && entry.lineEnd <= prev.lineEnd + 20;
+			if ((sameStart || contained) && !doWordIntervalsOverlap(prev.words, entry.words)) {
+				prev.words = mergeChronologicalWords(prev.words, entry.words);
+				prev.lineBegin = Math.min(prev.lineBegin, entry.lineBegin);
+				prev.lineEnd = Math.max(prev.lineEnd, entry.lineEnd);
+				prev.translations = mergeUniqueTranslations(prev.translations, entry.translations);
+				prev.romans = mergeUniqueRomans(prev.romans, entry.romans);
+				continue;
+			}
+			const cloned = {
+				...entry,
+				words: entry.words.map((w) => ({ ...w })),
+				translations: [...entry.translations],
+				romans: [...entry.romans],
+			};
+			if (sameStart) {
+				const prevFirst = prev.words[0]?.time ?? prev.lineBegin;
+				const curFirst = cloned.words[0]?.time ?? cloned.lineBegin;
+				if (curFirst < prevFirst) {
+					result[result.length - 1] = cloned;
+					prev.lineBegin = Math.max(prevFirst, cloned.lineBegin + 1);
+					prev.lineEnd = Math.max(prev.lineEnd, prev.lineBegin);
+					result.push(prev);
+				} else {
+					cloned.lineBegin = Math.max(curFirst, prev.lineBegin + 1);
+					cloned.lineEnd = Math.max(cloned.lineEnd, cloned.lineBegin);
+					result.push(cloned);
+				}
+				continue;
+			}
+			result.push(cloned);
+		}
+		return result;
+	};
+
 	const parseTtmlToYrcPayload = (ttmlXml) => {
 		const xml = String(ttmlXml ?? '');
 		if (!xml) return null;
 		const bodyMatch = xml.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
 		const bodyContent = bodyMatch ? bodyMatch[1] : xml;
-		const yrcLines = [];
-		const lrcLines = [];
-		const tlyricByLang = new Map();
-		const romalrcLines = [];
+		const rawEntries = [];
 		const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
 		let pMatch;
 		while ((pMatch = pRe.exec(bodyContent)) !== null) {
@@ -2260,6 +2368,17 @@
 			const lineBegin = pBegin ?? words[0].time;
 			const last = words[words.length - 1];
 			const lineEnd = pEnd ?? (last.time + last.duration);
+			rawEntries.push({ lineBegin, lineEnd, words, translations, romans });
+		}
+		if (!rawEntries.length) return null;
+
+		const entries = downgradeDuetParagraphs(rawEntries);
+		const yrcLines = [];
+		const lrcLines = [];
+		const tlyricByLang = new Map();
+		const romalrcLines = [];
+		for (const entry of entries) {
+			const { lineBegin, lineEnd, words, translations, romans } = entry;
 			const lineDuration = Math.max(0, lineEnd - lineBegin);
 			const plain = words.map((w) => w.word).join('').trim();
 			yrcLines.push(`[${lineBegin},${lineDuration}]${words.map((w) => `(${w.time},${w.duration},0)${formatWordText(w.word)}`).join('')}`);

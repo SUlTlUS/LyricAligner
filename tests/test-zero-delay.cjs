@@ -1237,3 +1237,39 @@ test('first-use welcome modal shows once, persists welcome-seen, and supports re
 	assert.equal(api.showWelcomeModal(false), false, 'must not reappear after dismissal');
 	assert.equal(api.showWelcomeModal(true), true, 'force reopen from settings must work');
 });
+
+test('AMLL TTML duet downgrade merges alternating lines chronologically and preserves true overlaps separately', () => {
+	const { api } = createHarness();
+	const alternatingTtml = `<tt><head><metadata>
+		<ttm:agent type="person" xml:id="v1"/>
+		<ttm:agent type="person" xml:id="v2"/>
+	</metadata></head><body><div>
+		<p begin="47.267" end="51.676" ttm:agent="v2"><span begin="47.267" end="47.451">绛</span><span begin="47.451" end="47.622">唇</span><span begin="47.674" end="48.075">点</span> <span begin="49.554" end="49.746">拂</span><span begin="49.763" end="49.924">红</span><span begin="49.924" end="50.396">纱</span><span begin="50.396" end="50.706">向</span><span begin="50.706" end="50.985">御</span><span begin="50.985" end="51.263">殿</span><span begin="51.263" end="51.676">前</span></p>
+		<p begin="47.267" end="51.676" ttm:agent="v1"><span begin="48.286" end="48.661">柳</span><span begin="48.661" end="48.822">眉</span><span begin="48.822" end="48.996">凝</span><span begin="48.996" end="49.388">烟</span></p>
+	</div></body></tt>`;
+	const alt = api.parseTtmlToYrcPayload(alternatingTtml);
+	assert.equal(alt.lrc.lyric.split('\n').length, 1);
+	assert.equal(alt.lrc.lyric, '[00:47.267]绛唇点 柳眉凝烟 拂红纱向御殿前');
+	const altWords = parseYrcWords(alt.yrc.lyric);
+	assert.equal(altWords.map((w) => w.text).join(''), '绛唇点 柳眉凝烟 拂红纱向御殿前');
+	for (let i = 1; i < altWords.length; i += 1) {
+		assert.ok(altWords[i].time >= altWords[i - 1].time, 'merged words must be chronological');
+	}
+	assert.equal(alt.amllMetaComplete, undefined, 'LA payload must remain without amllMetaComplete');
+
+	const simultaneousTtml = `<tt><head><metadata>
+		<ttm:agent type="person" xml:id="v1"/>
+		<ttm:agent type="person" xml:id="v2"/>
+	</metadata></head><body><div>
+		<p begin="10.000" end="12.000" ttm:agent="v1"><span begin="10.500" end="11.200">甲</span><span begin="11.200" end="12.000">唱</span></p>
+		<p begin="10.000" end="12.000" ttm:agent="v2"><span begin="10.000" end="11.000">乙</span><span begin="11.000" end="12.000">和</span></p>
+	</div></body></tt>`;
+	const sim = api.parseTtmlToYrcPayload(simultaneousTtml);
+	const simLines = sim.yrc.lyric.split('\n');
+	assert.equal(simLines.length, 2, 'true overlapping vocals must stay separate lines');
+	const ts0 = Number(simLines[0].match(/^\[(\d+),/)[1]);
+	const ts1 = Number(simLines[1].match(/^\[(\d+),/)[1]);
+	assert.ok(ts1 > ts0, `expected strictly increasing line timestamps (${ts0} < ${ts1})`);
+	assert.equal(parseYrcWords(simLines[0]).map((w) => w.text).join(''), '乙和');
+	assert.equal(parseYrcWords(simLines[1]).map((w) => w.text).join(''), '甲唱');
+});
