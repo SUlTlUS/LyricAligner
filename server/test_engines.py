@@ -306,6 +306,45 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertFalse(srv._is_allowed_update_url('http://github.com/foo.exe'))
         self.assertFalse(srv._is_allowed_update_url('https://evil.example/foo.exe'))
 
+    def test_web_update_parsers(self):
+        import server as srv
+        html = '''
+        <ul>
+          <li><a href="/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAligner-0.3.1.plugin">plugin</a></li>
+          <li><a href="/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-Setup-0.3.1.exe">setup</a></li>
+          <li><a href="/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-Setup-0.3.1.exe">dup</a></li>
+          <li><a href="/SUlTlUS/LyricAligner/releases/download/v0.3.1/LyricAlignerServer-win64.zip">zip</a></li>
+        </ul>
+        '''
+        assets = srv._parse_expanded_assets_html(html, 'v0.3.1')
+        self.assertEqual(len(assets), 3)
+        notes_data = [{
+            'version': '0.3.1',
+            'changes': [
+                ['add', '新增功能', True],
+                ['fix', '修复问题', False],
+            ],
+        }]
+        notes = srv._format_whats_new_notes(notes_data, 'v0.3.1')
+        self.assertIn('## v0.3.1', notes)
+        self.assertIn('- [新增] **新增功能**', notes)
+        self.assertIn('- [修复] 修复问题', notes)
+        info = srv._parse_release_info(
+            {
+                'tag_name': 'v0.3.1',
+                'html_url': 'https://github.com/SUlTlUS/LyricAligner/releases/tag/v0.3.1',
+                'body': notes,
+                'published_at': '',
+                'assets': assets,
+            },
+            current_version='0.3.0',
+            install_mode='installer',
+        )
+        self.assertTrue(info['hasUpdate'])
+        self.assertTrue(info['canAutoUpdate'])
+        self.assertEqual(info['installerAsset']['name'], 'LyricAlignerServer-Setup-0.3.1.exe')
+        self.assertEqual(srv._format_whats_new_notes(notes_data, '9.9.9'), '')
+
 
 if __name__ == '__main__':
     unittest.main()

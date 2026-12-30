@@ -15,7 +15,7 @@ from collections import OrderedDict, deque
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import urllib.request
 import webbrowser
 
@@ -156,6 +156,8 @@ def _trigger_restart(target_port):
 
 UPDATE_REPO = 'SUlTlUS/LyricAligner'
 UPDATE_API_URL = f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest'
+UPDATE_WEB_LATEST_URL = f'https://github.com/{UPDATE_REPO}/releases/latest'
+UPDATE_RAW_BASE_URL = f'https://raw.githubusercontent.com/{UPDATE_REPO}'
 _UPDATE_ALLOWED_HOSTS = {
     'github.com',
     'objects.githubusercontent.com',
@@ -249,38 +251,152 @@ def _parse_release_info(release_data, current_version=None, install_mode=None):
     }
 
 
+def _format_whats_new_notes(whats_new_data, version):
+    target = str(version or '').strip().lstrip('vV')
+    if not target or not isinstance(whats_new_data, list):
+        return ''
+    entry = None
+    for item in whats_new_data:
+        if isinstance(item, dict) and str(item.get('version') or '').strip().lstrip('vV') == target:
+            entry = item
+            break
+    if not entry or not isinstance(entry.get('changes'), list):
+        return ''
+    tag_map = {
+        'add': '新增',
+        'fix': '修复',
+        'optimize': '优化',
+        'remove': '移除',
+        'revert': '回退',
+    }
+    lines = [f'## v{target}', '']
+    for row in entry['changes']:
+        if not isinstance(row, list) or len(row) < 2:
+            continue
+        kind = str(row[0] or '').strip()
+        text = str(row[1] or '').strip()
+        highlight = bool(row[2]) if len(row) > 2 else False
+        if not text:
+            continue
+        label = tag_map.get(kind, kind)
+        body = f'**{text}**' if highlight else text
+        lines.append(f'- [{label}] {body}')
+    return '\n'.join(lines) if len(lines) > 2 else ''
+
+
+def _parse_expanded_assets_html(html_text, tag):
+    if not html_text or not tag:
+        return []
+    prefix = f'/{UPDATE_REPO}/releases/download/{tag}/'
+    pattern = re.compile(re.escape(prefix) + r'([^"\'<>\s?#]+)', re.IGNORECASE)
+    assets = []
+    seen = set()
+    for m in pattern.finditer(html_text):
+        raw_name = m.group(1)
+        name = unquote(raw_name).strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        assets.append({
+            'name': name,
+            'browser_download_url': f'https://github.com{prefix}{raw_name}',
+            'size': 0,
+        })
+    return assets
+
+
+def _fetch_release_via_web():
+    headers = {'User-Agent': f'LyricAlignerServer/{SERVER_VERSION}'}
+    req = urllib.request.Request(UPDATE_WEB_LATEST_URL, headers=headers, method='HEAD')
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            final_url = resp.geturl()
+    except Exception:
+        req = urllib.request.Request(UPDATE_WEB_LATEST_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            final_url = resp.geturl()
+    m = re.search(r'/releases/tag/([^/?#]+)', final_url or '')
+    if not m:
+        raise ValueError('仓库暂无正式发布')
+    tag = unquote(m.group(1)).strip()
+    version = tag.lstrip('vV').strip()
+
+    assets = []
+    assets_url = f'https://github.com/{UPDATE_REPO}/releases/expanded_assets/{tag}'
+    req_assets = urllib.request.Request(assets_url, headers=headers)
+    with urllib.request.urlopen(req_assets, timeout=10) as resp:
+        html_text = resp.read(1024 * 1024).decode('utf-8', errors='replace')
+    assets = _parse_expanded_assets_html(html_text, tag)
+
+    notes = ''
+    try:
+        wn_url = f'{UPDATE_RAW_BASE_URL}/{tag}/src/whats-new.json'
+        req_wn = urllib.request.Request(wn_url, headers=headers)
+        with urllib.request.urlopen(req_wn, timeout=6) as resp:
+            wn_data = json.loads(resp.read(512 * 1024).decode('utf-8'))
+        notes = _format_whats_new_notes(wn_data, version)
+    except Exception:
+        pass
+
+    return {
+        'tag_name': tag,
+        'html_url': final_url,
+        'body': notes,
+        'published_at': '',
+        'assets': assets,
+    }
+
+
+def _friendly_update_error(exc):
+    msg = str(exc or '').strip()
+    low = msg.lower()
+    if 'rate limit' in low or '403' in low or '429' in low:
+        return 'GitHub 请求受限（rate limit），请稍后重试或点击「前往 Release 页面」手动查看'
+    return msg[:180] or '网络异常'
+
+
 def _check_for_update(force=False):
     now = time.time()
     with _UPDATE_LOCK:
         cached = _UPDATE_CACHE.get('result')
         if not force and cached and (now - _UPDATE_CACHE.get('checkedAt', 0.0) < 600.0):
             return cached
-    req = urllib.request.Request(
-        UPDATE_API_URL,
-        headers={
-            'User-Agent': f'LyricAlignerServer/{SERVER_VERSION}',
-            'Accept': 'application/vnd.github+json',
-        },
-    )
+    last_exc = None
+    data = None
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read(2 * 1024 * 1024)
-        data = json.loads(raw.decode('utf-8'))
-        result = _parse_release_info(data, SERVER_VERSION, _detect_install_mode())
-        result['checkedAt'] = now
-        if result.get('ok'):
-            with _UPDATE_LOCK:
-                _UPDATE_CACHE['checkedAt'] = now
-                _UPDATE_CACHE['result'] = result
-        return result
+        data = _fetch_release_via_web()
     except Exception as exc:
-        return {
-            'ok': False,
-            'error': str(exc)[:180],
-            'currentVersion': SERVER_VERSION,
-            'installMode': _detect_install_mode(),
-            'releaseUrl': f'https://github.com/{UPDATE_REPO}/releases',
-        }
+        last_exc = exc
+
+    if data is None:
+        req = urllib.request.Request(
+            UPDATE_API_URL,
+            headers={
+                'User-Agent': f'LyricAlignerServer/{SERVER_VERSION}',
+                'Accept': 'application/vnd.github+json',
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read(2 * 1024 * 1024)
+            data = json.loads(raw.decode('utf-8'))
+        except Exception as exc:
+            err_msg = _friendly_update_error(last_exc if (last_exc and '暂无正式发布' in str(last_exc)) else exc)
+            return {
+                'ok': False,
+                'error': err_msg,
+                'currentVersion': SERVER_VERSION,
+                'installMode': _detect_install_mode(),
+                'releaseUrl': f'https://github.com/{UPDATE_REPO}/releases',
+            }
+
+    result = _parse_release_info(data, SERVER_VERSION, _detect_install_mode())
+    result['checkedAt'] = now
+    if result.get('ok'):
+        with _UPDATE_LOCK:
+            _UPDATE_CACHE['checkedAt'] = now
+            _UPDATE_CACHE['result'] = result
+    return result
 
 
 def _get_update_status():
