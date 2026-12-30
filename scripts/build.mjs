@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
-const files = ['manifest.json', 'main.js', 'preview.webp', 'LICENSE'];
+const files = ['manifest.json', 'main.js', 'preview.webp'];
 
 execFileSync(process.execPath, ['--check', path.join(root, 'main.js')], { stdio: 'inherit' });
 

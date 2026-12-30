@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./dist/manifest.json').version")
           PKG="LyricAligner-${VERSION}.plugin"
-          (cd dist && zip -9 "../$PKG" manifest.json main.js preview.webp LICENSE)
+          (cd dist && zip -9 "../$PKG" manifest.json main.js preview.webp)
           echo "package=$PKG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           unzip -l "$PKG"
