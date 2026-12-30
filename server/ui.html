@@ -819,7 +819,6 @@ a:hover { text-decoration: underline; }
     <div class="panel">
       <h2 class="section-title" style="margin-bottom:10px;">开箱使用</h2>
       <ol class="steps">
-        <li><b>启动服务</b>：安装 <code>LyricAlignerServer-win-Setup.exe</code>（安装包，支持 Velopack 增量更新）或解压运行 <code>LyricAlignerServer-win-Portable.zip</code>（绿色便携版），也可按 <code>server/requirements.txt</code> 安装 Python <b>3.10–3.12</b> 依赖后运行 <code>server/start.ps1</code>；首次未安装模型时会自动打开本控制台，点击下方「导入 / 下载模型」即可获取 HubertFA / 人声分离模型并热加载生效。服务运行于 <b id="quickStartAddr">127.0.0.1:19764</b>（重复启动自动唤起本页，支持自定义端口与托盘开机自启；在线播放无需 FFmpeg，本地文件对齐需安装 FFmpeg）。</li>
         <li><b>安装插件</b>：在 BetterNCM 安装 <b>LyricAligner</b>（留空密钥自动认证并校验版本兼容）；支持桥接歌词插件直接联动，或在插件设置开启「拦截网易云底层歌词 API（通用模式）」兼容原生歌词页与其他插件（内置 <b>AMLL TTML DB</b> 支持，按 官方 YRC &gt; AMLL &gt; LyricAligner 优先，不重复推理）。</li>
         <li><b>播放体验</b>：遇到缺少逐字歌词的歌曲，先用纯前端音素预测零延迟显示 <code>LyricAligner(音素)</code>（离线可用），服务端在线时自动完成真实音频对齐与按歌曲分组缓存并切换为 <code>LyricAligner(模型)</code>。</li>
       </ol>
@@ -1410,7 +1409,6 @@ const renderStatus = (data) => {
 
   $('uptimeVal').textContent = fmtUptime(baseUptimeSec);
   $('lastSyncMeta').textContent = '上次更新 ' + fmtNow();
-  if ($('quickStartAddr')) $('quickStartAddr').textContent = '127.0.0.1:' + (data.port || 19764);
   const pyVer = data.dependencies?.pythonVersion || '—';
   $('procMeta').textContent = `PID ${data.pid} · 端口 ${data.port} · Python ${pyVer}`;
   const pluginEl = $('pluginCompatMeta');
