@@ -3186,7 +3186,7 @@
 			cacheBody.className = 'hfa-card-body';
 			const cacheCardTitle = document.createElement('div');
 			cacheCardTitle.className = 'hfa-card-title';
-			cacheCardTitle.textContent = '时间轴缓存';
+			cacheCardTitle.textContent = '歌词缓存';
 			const cacheDesc = document.createElement('div');
 			cacheDesc.className = 'hfa-card-desc';
 			cacheDesc.textContent = '新版生成后会自动替换对应旧缓存，也可在此手动清理旧版条目。';
