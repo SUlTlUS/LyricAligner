@@ -26,12 +26,19 @@ jobs:
           node --check main.js
           node --test test-pts.cjs test-zero-delay.cjs
 
-      - name: Package .plugin archive
+      - name: Verify dist matches root
+        run: |
+          for f in manifest.json main.js LICENSE; do
+            test -f "dist/$f" || { echo "Missing dist/$f" >&2; exit 1; }
+            cmp -s "$f" "dist/$f" || { echo "dist/$f differs from root $f" >&2; exit 1; }
+          done
+
+      - name: Package .plugin archive from dist
         id: pkg
         run: |
-          VERSION=$(node -p "require('./manifest.json').version")
+          VERSION=$(node -p "require('./dist/manifest.json').version")
           PKG="LyricAligner-${VERSION}.plugin"
-          zip -9 "$PKG" manifest.json main.js LICENSE
+          (cd dist && zip -9 "../$PKG" manifest.json main.js LICENSE)
           echo "package=$PKG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           unzip -l "$PKG"

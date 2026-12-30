@@ -2,6 +2,7 @@
 .github/
 .gitignore
 .betterncm-ignore
+dist/
 server/
 test-*.cjs
 README.md
