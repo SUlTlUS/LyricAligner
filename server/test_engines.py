@@ -383,6 +383,19 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertEqual(info['installerAsset']['name'], 'LyricAlignerServer-Setup-0.3.1.exe')
         self.assertEqual(srv._format_whats_new_notes(notes_data, '9.9.9'), '')
 
+    def test_tray_icon_multi_res_and_dpi_helpers(self):
+        from PIL import Image
+        import tray
+        ico_path = SERVER_DIR / 'tray.ico'
+        self.assertTrue(ico_path.is_file())
+        with Image.open(ico_path) as im:
+            sizes = im.info.get('sizes') or set()
+            for req in ((16, 16), (20, 20), (24, 24), (32, 32), (48, 48), (256, 256)):
+                self.assertIn(req, sizes, f'tray.ico missing size {req}')
+        cx, cy = tray._get_tray_icon_size()
+        self.assertGreaterEqual(cx, 16)
+        self.assertGreaterEqual(cy, 16)
+
 
 if __name__ == '__main__':
     unittest.main()

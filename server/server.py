@@ -1224,6 +1224,18 @@ class Handler(BaseHTTPRequestHandler):
             if UI_PATH.is_file():
                 return self.reply_html(200, UI_PATH.read_bytes())
             return self.reply_html(404, b'<h1>ui.html not found</h1>')
+        if path == '/favicon.ico':
+            if ICON_PATH.is_file():
+                ico_bytes = ICON_PATH.read_bytes()
+                self.send_response(200)
+                self._send_common_headers()
+                self.send_header('Content-Type', 'image/x-icon')
+                self.send_header('Cache-Control', 'public, max-age=86400')
+                self.send_header('Content-Length', str(len(ico_bytes)))
+                self.end_headers()
+                self.wfile.write(ico_bytes)
+                return
+            return self.reply(404, {'error': 'not found'})
         if path == '/health':
             qs = parse_qs(parsed.query)
             pv = (qs.get('pluginVersion') or [''])[0] or self.headers.get('X-LyricAligner-Plugin-Version', '')

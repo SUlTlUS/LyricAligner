@@ -18,6 +18,7 @@ LEGACY_RUN_REG_NAME = 'HubertFALyricsServer'
 WM_NULL = 0x0000
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_DPICHANGED = 0x02E0
 WM_APP = 0x8000
 WM_TRAYICON = WM_APP + 20
 WM_LBUTTONUP = 0x0202
@@ -47,8 +48,78 @@ TPM_NONOTIFY = 0x0080
 
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x00000010
+LR_DEFAULTSIZE = 0x00000040
 SM_CXSMICON = 49
 SM_CYSMICON = 50
+
+
+def _enable_dpi_awareness():
+    """Enable Per-Monitor DPI Awareness V2 so tray icon & menu stay crisp at any Windows scale."""
+    if sys.platform != 'win32':
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore
+        if shcore.SetProcessDpiAwareness(2) == 0:  # PROCESS_PER_MONITOR_DPI_AWARE
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _enable_system_menu_theme():
+    """Allow native Win32 context menu to follow Windows 10/11 dark/light theme."""
+    if sys.platform != 'win32':
+        return
+    try:
+        uxtheme = ctypes.WinDLL('uxtheme')
+        set_mode = uxtheme[135]  # SetPreferredAppMode
+        set_mode.argtypes = [ctypes.c_int]
+        set_mode.restype = ctypes.c_int
+        set_mode(1)  # AllowDark
+        flush_themes = uxtheme[136]  # FlushMenuThemes
+        flush_themes.restype = None
+        flush_themes()
+    except Exception:
+        pass
+
+
+def _get_tray_icon_size():
+    """Return DPI-aware small icon dimensions (cx, cy) for the system tray."""
+    if sys.platform != 'win32':
+        return (16, 16)
+    user32 = ctypes.windll.user32
+    dpi = 96
+    try:
+        user32.GetDpiForSystem.restype = wintypes.UINT
+        dpi = int(user32.GetDpiForSystem() or 96)
+    except Exception:
+        pass
+    try:
+        user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
+        user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+        cx = int(user32.GetSystemMetricsForDpi(SM_CXSMICON, dpi) or 0)
+        cy = int(user32.GetSystemMetricsForDpi(SM_CYSMICON, dpi) or 0)
+        if cx >= 16 and cy >= 16:
+            return (cx, cy)
+    except Exception:
+        pass
+    try:
+        cx = int(user32.GetSystemMetrics(SM_CXSMICON) or 16)
+        cy = int(user32.GetSystemMetrics(SM_CYSMICON) or 16)
+        return (max(16, cx), max(16, cy))
+    except Exception:
+        return (16, 16)
 
 # Menu command IDs
 ID_OPEN = 1001
@@ -181,6 +252,9 @@ def run_tray(
     if sys.platform != 'win32':
         return
 
+    _enable_dpi_awareness()
+    _enable_system_menu_theme()
+
     ensure_icon(icon_path)
 
     LRESULT = ctypes.c_ssize_t
@@ -304,9 +378,16 @@ def run_tray(
     tooltip = f'LyricAligner Server (127.0.0.1:{port})'
     wm_taskbar_created = user32.RegisterWindowMessageW('TaskbarCreated')
     hinstance = kernel32.GetModuleHandleW(None)
-    cx = user32.GetSystemMetrics(SM_CXSMICON) or 16
-    cy = user32.GetSystemMetrics(SM_CYSMICON) or 16
-    hicon = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+    cx, cy = _get_tray_icon_size()
+
+    def load_tray_hicon(target_cx, target_cy):
+        icon = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, target_cx, target_cy, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        if not icon:
+            icon = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, target_cx, target_cy, LR_LOADFROMFILE)
+        return icon
+
+    hicon = load_tray_hicon(cx, cy)
+    icon_holder = [hicon]
 
     nid = NOTIFYICONDATAW()
     nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
@@ -410,6 +491,26 @@ def run_tray(
         if wm_taskbar_created and msg == wm_taskbar_created:
             add_icon()
             return 0
+        if msg == WM_DPICHANGED:
+            try:
+                new_dpi = int(wparam & 0xFFFF)
+                if new_dpi > 0:
+                    user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
+                    user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+                    ncx = int(user32.GetSystemMetricsForDpi(SM_CXSMICON, new_dpi) or cx)
+                    ncy = int(user32.GetSystemMetricsForDpi(SM_CYSMICON, new_dpi) or cy)
+                    new_icon = load_tray_hicon(max(16, ncx), max(16, ncy))
+                    if new_icon:
+                        old_icon = icon_holder[0]
+                        icon_holder[0] = new_icon
+                        nid.hIcon = new_icon
+                        if nid.hWnd and not removed[0]:
+                            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+                        if old_icon:
+                            user32.DestroyIcon(old_icon)
+            except Exception:
+                pass
+            return 0
         if msg == WM_CLOSE:
             request_quit()
             return 0
@@ -432,8 +533,8 @@ def run_tray(
         0, 0, 0, 0, None, None, hinstance, None,
     )
     if not hwnd:
-        if hicon:
-            user32.DestroyIcon(hicon)
+        if icon_holder[0]:
+            user32.DestroyIcon(icon_holder[0])
         return
 
     nid.hWnd = hwnd
