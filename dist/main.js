@@ -2526,6 +2526,135 @@
 
 	installApiInterceptors();
 
+	const openExternalUrl = (url) => {
+		if (typeof betterncm !== 'undefined' && typeof betterncm?.ncm?.openUrl === 'function') {
+			betterncm.ncm.openUrl(url);
+		} else if (typeof betterncm !== 'undefined' && typeof betterncm?.app?.exec === 'function') {
+			betterncm.app.exec(url);
+		} else {
+			window.open?.(url, '_blank');
+		}
+	};
+
+	const WELCOME_SEEN_KEY = 'welcome-seen';
+	const WELCOME_MODAL_ID = 'lyric-aligner-welcome-modal';
+
+	const showWelcomeModal = (force = false) => {
+		if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
+			return false;
+		}
+		if (!force && readSetting(WELCOME_SEEN_KEY, '') === '1') {
+			return false;
+		}
+		if (typeof document.getElementById === 'function' && document.getElementById(WELCOME_MODAL_ID)) {
+			return false;
+		}
+
+		const overlay = document.createElement('div');
+		overlay.id = WELCOME_MODAL_ID;
+		overlay.setAttribute('role', 'dialog');
+		overlay.setAttribute('aria-modal', 'true');
+		overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(10,12,18,0.62);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;';
+
+		const card = document.createElement('div');
+		card.style.cssText = 'width:min(480px,100%);border-radius:16px;padding:22px 24px 20px;background:#1e2029;color:#f3f4f6;border:1px solid rgba(255,255,255,0.12);box-shadow:0 20px 60px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:14px;line-height:1.55;box-sizing:border-box;';
+
+		const head = document.createElement('div');
+		head.style.cssText = 'display:flex;align-items:center;gap:12px;';
+		const logo = document.createElement('div');
+		logo.style.cssText = 'width:40px;height:40px;border-radius:11px;background:linear-gradient(135deg,#ff5147,#e60026);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:20px;flex-shrink:0;';
+		logo.textContent = 'L';
+		const titleBox = document.createElement('div');
+		titleBox.style.cssText = 'display:flex;flex-direction:column;gap:2px;min-width:0;';
+		const titleRow = document.createElement('div');
+		titleRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
+		const titleEl = document.createElement('div');
+		titleEl.style.cssText = 'font-size:18px;font-weight:800;letter-spacing:-0.01em;';
+		titleEl.textContent = '欢迎使用 LyricAligner';
+		const verBadge = document.createElement('span');
+		verBadge.style.cssText = 'font-size:11px;font-weight:700;padding:1px 8px;border-radius:999px;background:rgba(255,255,255,0.10);color:#d1d5db;';
+		verBadge.textContent = 'v' + PLUGIN_VERSION;
+		titleRow.append(titleEl, verBadge);
+		const subEl = document.createElement('div');
+		subEl.style.cssText = 'font-size:12.5px;color:#9ca3af;';
+		subEl.textContent = 'BetterNCM 逐字歌词对齐插件 · 首次使用引导';
+		titleBox.append(titleRow, subEl);
+		head.append(logo, titleBox);
+
+		const makeStep = (num, title, desc) => {
+			const row = document.createElement('div');
+			row.style.cssText = 'display:flex;gap:10px;padding:10px 12px;border-radius:11px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.07);';
+			const numEl = document.createElement('div');
+			numEl.style.cssText = 'width:22px;height:22px;border-radius:50%;background:rgba(255,59,48,0.20);color:#ff6b63;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:2px;';
+			numEl.textContent = String(num);
+			const body = document.createElement('div');
+			body.style.cssText = 'display:flex;flex-direction:column;gap:2px;font-size:12.5px;';
+			const tEl = document.createElement('div');
+			tEl.style.cssText = 'font-weight:700;color:#f9fafb;';
+			tEl.textContent = title;
+			const dEl = document.createElement('div');
+			dEl.style.cssText = 'color:#b5bcc8;';
+			dEl.textContent = desc;
+			body.append(tEl, dEl);
+			row.append(numEl, body);
+			return row;
+		};
+
+		const steps = document.createElement('div');
+		steps.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+		steps.append(
+			makeStep(1, '开箱即用', '缺少逐字歌词时立即启用纯前端音素预测（LyricAligner(音素)），离线可用；可在设置中开启「拦截网易云底层歌词 API（通用模式）」与 AMLL TTML 歌词库，并自定义官方 / AMLL / LyricAligner 优先级。'),
+			makeStep(2, '本地高精度对齐（可选）', '启动 LyricAlignerServer 并在控制台一键导入或下载 HubertFA / 人声分离模型，播放时自动完成真实歌声对齐并切换为 LyricAligner(模型)。'),
+		);
+
+		const linksRow = document.createElement('div');
+		linksRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
+		const makeBtn = (label, primary = false) => {
+			const b = document.createElement('button');
+			b.type = 'button';
+			b.textContent = label;
+			b.style.cssText = primary
+				? 'border:none;border-radius:9px;padding:7px 16px;background:#ff3b30;color:#fff;font-size:13px;font-weight:700;cursor:pointer;'
+				: 'border:1px solid rgba(255,255,255,0.14);border-radius:9px;padding:6px 12px;background:rgba(255,255,255,0.06);color:#e5e7eb;font-size:12px;font-weight:600;cursor:pointer;';
+			return b;
+		};
+		const consoleBtn = makeBtn('打开服务端控制台');
+		consoleBtn.addEventListener('click', () => openExternalUrl(getEndpoint().replace(/\/line$/, '/')));
+		const repoBtn = makeBtn('GitHub 仓库 / 下载服务端');
+		repoBtn.addEventListener('click', () => openExternalUrl('https://github.com/SUlTlUS/LyricAligner'));
+		const issueBtn = makeBtn('问题反馈');
+		issueBtn.addEventListener('click', () => openExternalUrl('https://github.com/SUlTlUS/LyricAligner/issues'));
+		linksRow.append(consoleBtn, repoBtn, issueBtn);
+
+		const footer = document.createElement('div');
+		footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:4px;';
+		const hint = document.createElement('span');
+		hint.style.cssText = 'font-size:11.5px;color:#9ca3af;';
+		hint.textContent = '之后可随时在插件设置点击「使用引导」重新打开';
+		const startBtn = makeBtn('开始使用', true);
+		footer.append(hint, startBtn);
+
+		const onKeyDown = (e) => {
+			if (e?.key === 'Escape') dismiss();
+		};
+		const dismiss = () => {
+			writeSetting(WELCOME_SEEN_KEY, '1');
+			document.removeEventListener?.('keydown', onKeyDown);
+			overlay.remove?.();
+			if (overlay.parentNode?.removeChild) overlay.parentNode.removeChild(overlay);
+		};
+		startBtn.addEventListener('click', dismiss);
+		overlay.addEventListener('click', (e) => {
+			if (e?.target === overlay) dismiss();
+		});
+		document.addEventListener?.('keydown', onKeyDown);
+
+		card.append(head, steps, linksRow, footer);
+		overlay.appendChild(card);
+		document.body.appendChild(overlay);
+		return true;
+	};
+
 	window.rnpLyricAlignerBridge = {
 		version: PLUGIN_VERSION,
 		apiVersion: API_VERSION,
@@ -2537,6 +2666,7 @@
 		notifyExternalWordLyrics,
 		getPriorityOrder,
 		setPriorityOrder,
+		showWelcomeModal,
 		predictLineAlignment,
 		isMetadataLyricLine,
 		isRapLine,
@@ -2567,6 +2697,11 @@
 			document.dispatchEvent(new Event('rnp-lyric-format-changed'));
 		}
 	}, 1000);
+	if (typeof document !== 'undefined' && document.body && typeof window.setTimeout === 'function') {
+		window.setTimeout(() => {
+			showWelcomeModal(false);
+		}, 1200);
+	}
 
 	if (typeof plugin !== 'undefined' && typeof plugin?.onConfig === 'function') {
 		plugin.onConfig(() => {
@@ -2824,17 +2959,13 @@
 			healthBadge.textContent = '检测服务中…';
 			titleWrap.append(titleEl, verBadge, healthBadge);
 
-			const openExternalUrl = (url) => {
-				if (typeof betterncm !== 'undefined' && typeof betterncm?.ncm?.openUrl === 'function') {
-					betterncm.ncm.openUrl(url);
-				} else if (typeof betterncm !== 'undefined' && typeof betterncm?.app?.exec === 'function') {
-					betterncm.app.exec(url);
-				} else {
-					window.open?.(url, '_blank');
-				}
-			};
 			const headerActions = document.createElement('div');
 			headerActions.className = 'hfa-actions';
+			const guideBtn = document.createElement('button');
+			guideBtn.type = 'button';
+			guideBtn.className = 'hfa-btn';
+			guideBtn.textContent = '使用引导';
+			guideBtn.addEventListener('click', () => showWelcomeModal(true));
 			const repoBtn = document.createElement('button');
 			repoBtn.type = 'button';
 			repoBtn.className = 'hfa-btn';
@@ -2852,7 +2983,7 @@
 			openUiBtn.addEventListener('click', () => {
 				openExternalUrl(getEndpoint().replace(/\/line$/, '/'));
 			});
-			headerActions.append(repoBtn, issueBtn, openUiBtn);
+			headerActions.append(guideBtn, repoBtn, issueBtn, openUiBtn);
 			header.append(titleWrap, headerActions);
 			wrap.appendChild(header);
 

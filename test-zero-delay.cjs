@@ -1152,3 +1152,88 @@ test('user-configurable priority order overrides default Official > AMLL > Lyric
 	api.setPriorityOrder(['amll', 'bogus']);
 	assert.deepEqual([...api.getPriorityOrder()], ['amll', 'official', 'aligner']);
 });
+
+test('first-use welcome modal shows once, persists welcome-seen, and supports reopen', () => {
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	const byId = new Map();
+	const makeEl = (tag) => {
+		const listeners = new Map();
+		const el = {
+			tagName: String(tag).toUpperCase(),
+			id: '',
+			textContent: '',
+			children: [],
+			parentNode: null,
+			style: {},
+			setAttribute() {},
+			addEventListener(ev, fn) { listeners.set(ev, fn); },
+			append(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+			appendChild(node) {
+				node.parentNode = this;
+				this.children.push(node);
+				if (node.id) byId.set(node.id, node);
+				return node;
+			},
+			remove() {
+				if (this.id) byId.delete(this.id);
+				if (this.parentNode) {
+					this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+					this.parentNode = null;
+				}
+			},
+			click() { listeners.get('click')?.({ target: this }); },
+		};
+		return el;
+	};
+	const body = makeEl('body');
+	const windowObj = { setTimeout() { return 0; }, clearTimeout() {} };
+	const store = { getState: () => ({ playing: {} }), subscribe() {} };
+	const channel = { call() {}, registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }) };
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		localStorage: storage,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		performance: { now: () => 0 },
+		document: {
+			body,
+			dispatchEvent() {},
+			addEventListener() {},
+			removeEventListener() {},
+			createElement: makeEl,
+			getElementById: (id) => byId.get(id) || (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: async () => ({ ok: false }),
+	});
+
+	const api = windowObj.rnpLyricAlignerBridge;
+	assert.equal(api.showWelcomeModal(false), true);
+	assert.equal(body.children.length, 1);
+	assert.equal(api.showWelcomeModal(false), false, 'must not duplicate open modal');
+
+	// Find primary dismiss button ("开始使用") and click it
+	const findBtn = (node, label) => {
+		if (node.tagName === 'BUTTON' && node.textContent === label) return node;
+		for (const c of node.children || []) {
+			const hit = findBtn(c, label);
+			if (hit) return hit;
+		}
+		return null;
+	};
+	const startBtn = findBtn(body.children[0], '开始使用');
+	assert.ok(startBtn, 'expected 开始使用 button');
+	startBtn.click();
+
+	assert.equal(storage['hubertfa-lyrics-welcome-seen'], '1');
+	assert.equal(body.children.length, 0);
+	assert.equal(api.showWelcomeModal(false), false, 'must not reappear after dismissal');
+	assert.equal(api.showWelcomeModal(true), true, 'force reopen from settings must work');
+});
