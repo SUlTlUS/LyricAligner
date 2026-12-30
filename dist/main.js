@@ -3000,8 +3000,8 @@
 			coreGroup.appendChild(coreTitle);
 
 			coreGroup.appendChild(makeToggleCard(
-				'启用逐字对齐',
-				'无逐字歌词时立即用前端音素预测渲染（无需后端也可用），连接本地服务后会在后台完成真实音频对齐。',
+				'启用逐字歌词生成',
+				'音素预测生成时，可以连接本地服务端模型生成更准确的逐字歌词。第二次播放时直接使用缓存的歌词。',
 				isEnabled(),
 				(checked) => {
 					writeSetting('enabled', checked);
@@ -3012,7 +3012,7 @@
 			));
 			coreGroup.appendChild(makeToggleCard(
 				'队列下一首本地歌曲后台预对齐',
-				'播放空闲时预先分析队列中下一首未加密本地音频，切歌即刻命中缓存。',
+				'播放空闲时，本地服务端模型预先分析队列中下一首未加密本地音频。',
 				prealignNextEnabled(),
 				(checked) => {
 					writeSetting('prealign-next', checked);
@@ -3021,7 +3021,7 @@
 			));
 			coreGroup.appendChild(makeToggleCard(
 				'拦截网易云底层歌词 API（通用模式）',
-				'直接向网易云歌词接口注入逐字时间轴，原生歌词页与第三方歌词插件均可生效（实时生效，无需重启）。',
+				'直接向网易云歌词接口注入逐字时间轴，第三方歌词插件可生效（切歌后生效）。',
 				interceptApiEnabled(),
 				(checked) => {
 					writeSetting('intercept-api', checked);
