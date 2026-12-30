@@ -2824,19 +2824,36 @@
 			healthBadge.textContent = '检测服务中…';
 			titleWrap.append(titleEl, verBadge, healthBadge);
 
+			const openExternalUrl = (url) => {
+				if (typeof betterncm !== 'undefined' && typeof betterncm?.ncm?.openUrl === 'function') {
+					betterncm.ncm.openUrl(url);
+				} else if (typeof betterncm !== 'undefined' && typeof betterncm?.app?.exec === 'function') {
+					betterncm.app.exec(url);
+				} else {
+					window.open?.(url, '_blank');
+				}
+			};
+			const headerActions = document.createElement('div');
+			headerActions.className = 'hfa-actions';
+			const repoBtn = document.createElement('button');
+			repoBtn.type = 'button';
+			repoBtn.className = 'hfa-btn';
+			repoBtn.textContent = '开源仓库';
+			repoBtn.addEventListener('click', () => openExternalUrl('https://github.com/SUlTlUS/LyricAligner'));
+			const issueBtn = document.createElement('button');
+			issueBtn.type = 'button';
+			issueBtn.className = 'hfa-btn';
+			issueBtn.textContent = '问题反馈';
+			issueBtn.addEventListener('click', () => openExternalUrl('https://github.com/SUlTlUS/LyricAligner/issues'));
 			const openUiBtn = document.createElement('button');
 			openUiBtn.type = 'button';
 			openUiBtn.className = 'hfa-btn';
 			openUiBtn.textContent = '打开服务端页面';
 			openUiBtn.addEventListener('click', () => {
-				const url = getEndpoint().replace(/\/line$/, '/');
-				if (typeof betterncm !== 'undefined' && typeof betterncm?.app?.exec === 'function') {
-					betterncm.app.exec(url);
-				} else {
-					window.open?.(url, '_blank');
-				}
+				openExternalUrl(getEndpoint().replace(/\/line$/, '/'));
 			});
-			header.append(titleWrap, openUiBtn);
+			headerActions.append(repoBtn, issueBtn, openUiBtn);
+			header.append(titleWrap, headerActions);
 			wrap.appendChild(header);
 
 			// Two-column card grid

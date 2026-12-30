@@ -1,0 +1,15 @@
+{
+  "name": "lyric-aligner",
+  "version": "0.3.0",
+  "private": true,
+  "description": "BetterNCM word-by-word lyric aligner plugin (frontend phoneme prediction, AMLL TTML DB, optional local HubertFA server).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SUlTlUS/LyricAligner.git"
+  },
+  "scripts": {
+    "test": "node --test test-pts.cjs test-zero-delay.cjs",
+    "build": "node scripts/build.mjs"
+  }
+}

@@ -21,36 +21,64 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Syntax check & unit tests
+      - name: Test & build dist
         run: |
-          node --check main.js
-          node --test test-pts.cjs test-zero-delay.cjs
-
-      - name: Verify dist matches root
-        run: |
-          for f in manifest.json main.js LICENSE; do
-            test -f "dist/$f" || { echo "Missing dist/$f" >&2; exit 1; }
-            cmp -s "$f" "dist/$f" || { echo "dist/$f differs from root $f" >&2; exit 1; }
-          done
+          npm test
+          npm run build
 
       - name: Package .plugin archive from dist
         id: pkg
         run: |
           VERSION=$(node -p "require('./dist/manifest.json').version")
           PKG="LyricAligner-${VERSION}.plugin"
-          (cd dist && zip -9 "../$PKG" manifest.json main.js LICENSE)
+          (cd dist && zip -9 "../$PKG" manifest.json main.js preview.webp LICENSE)
           echo "package=$PKG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           unzip -l "$PKG"
 
-      - name: Upload workflow artifact
+      - name: Upload plugin artifact
         uses: actions/upload-artifact@v4
         with:
           name: LyricAligner-plugin
           path: ${{ steps.pkg.outputs.package }}
 
-      - name: Publish GitHub Release
+      - name: Publish plugin to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.pkg.outputs.package }}
+
+  build-server:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller
+
+      - name: Run server unit tests
+        run: python server/test_engines.py
+
+      - name: Build LyricAlignerServer-win64.zip
+        shell: pwsh
+        run: ./server/build_exe.ps1
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LyricAlignerServer-win64
+          path: server/dist/LyricAlignerServer-win64.zip
+
+      - name: Publish server to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: server/dist/LyricAlignerServer-win64.zip

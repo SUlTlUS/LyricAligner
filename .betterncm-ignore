@@ -3,6 +3,8 @@
 .gitignore
 .betterncm-ignore
 dist/
+package.json
+scripts/
 server/
 test-*.cjs
 README.md
