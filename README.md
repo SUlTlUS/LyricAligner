@@ -56,4 +56,4 @@
 ## 本地测试
 
 - Python 单元测试：`python server/test_engines.py`
-- 插件测试（需先启动本机服务以运行 `test-online.cjs`）：`node --test test-online.cjs test-pts.cjs test-zero-delay.cjs`
+- 插件测试（需先启动本机服务以运行 `test-online.cjs`）：`node --test tests/test-online.cjs tests/test-pts.cjs tests/test-zero-delay.cjs`

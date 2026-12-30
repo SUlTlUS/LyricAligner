@@ -4,7 +4,7 @@ const {execFileSync} = require('node:child_process');
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const path = require('node:path');
-const root = path.resolve(__dirname, '../HubertFA');
+const root = path.resolve(__dirname, '../../HubertFA');
 const text = fs.readFileSync(path.join(root,'test.txt'),'utf8').trim();
 const lines = [{time:0,duration:6192,originalLyric:text}];
 const storage = Object.create({
@@ -23,7 +23,7 @@ const channel = {call(){},registerCall:{__rnpMultiplexer:{
 let requests = 0;
 function load(){
 	const window = {setTimeout(){}};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname,'main.js'),'utf8'),{
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname,'..','src','main.js'),'utf8'),{
 		window,channel,localStorage:storage,console,Blob,Event,
 		document:{dispatchEvent(){},getElementById:()=>({_reactRootContainer:{_internalRoot:{current:{memoizedProps:{store}}}}})},
 		betterncm:{fs:{readFileText:()=>fs.readFileSync(path.join(root,'rnp.key'),'ascii')}},

@@ -4,10 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const srcDir = path.join(root, 'src');
 const dist = path.join(root, 'dist');
 const files = ['manifest.json', 'main.js', 'preview.webp'];
 
-execFileSync(process.execPath, ['--check', path.join(root, 'main.js')], { stdio: 'inherit' });
+execFileSync(process.execPath, ['--check', path.join(srcDir, 'main.js')], { stdio: 'inherit' });
 
 fs.mkdirSync(dist, { recursive: true });
 for (const entry of fs.readdirSync(dist)) {
@@ -16,10 +17,27 @@ for (const entry of fs.readdirSync(dist)) {
   }
 }
 for (const name of files) {
-  const src = path.join(root, name);
+  const src = path.join(srcDir, name);
   if (!fs.existsSync(src)) {
-    throw new Error(`Missing required file: ${name}`);
+    throw new Error(`Missing required source file: src/${name}`);
   }
   fs.copyFileSync(src, path.join(dist, name));
 }
 console.log(`Built dist/ with: ${files.join(', ')}`);
+
+const manifest = JSON.parse(fs.readFileSync(path.join(dist, 'manifest.json'), 'utf8'));
+const pkgName = `${manifest.name || 'LyricAligner'}-${manifest.version}.plugin`;
+const pkgPath = path.join(root, pkgName);
+if (fs.existsSync(pkgPath)) fs.rmSync(pkgPath, { force: true });
+
+try {
+  if (process.platform === 'win32') {
+    const ps = `Add-Type -AssemblyName System.IO.Compression; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::Open('${pkgPath.replace(/'/g, "''")}', [System.IO.Compression.ZipArchiveMode]::Create); try { foreach ($n in @('manifest.json','main.js','preview.webp')) { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, (Join-Path '${dist.replace(/'/g, "''")}' $n), $n) } } finally { $z.Dispose() }`;
+    execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'inherit' });
+  } else {
+    execFileSync('zip', ['-9', pkgPath, ...files], { cwd: dist, stdio: 'inherit' });
+  }
+  console.log(`Packaged ${pkgName} at repo root`);
+} catch (err) {
+  console.warn(`Skipped .plugin packaging: ${err.message}`);
+}

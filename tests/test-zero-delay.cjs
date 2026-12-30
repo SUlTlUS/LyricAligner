@@ -38,7 +38,7 @@ function createHarness({ playing, playingList, readLocal, fetchImpl, initialStor
 		},
 		...(readLocal ? { rnpLocalLyricsBridge: { readLocal } } : {}),
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 		window,
 		channel,
 		localStorage: storage,
@@ -273,7 +273,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	let fetchCount = 0;
 	const loadPlugin = () => {
 		const window = { setTimeout() {}, clearTimeout() {} };
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 			window,
 			channel,
 			localStorage: storage,
@@ -717,7 +717,7 @@ test('API interception injects YRC on fetch when enabled and passes through when
 				__rnpMultiplexer: { addListener() {}, removeListener() {} },
 			}),
 		};
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 			window: windowObj,
 			channel,
 			localStorage: storage,
@@ -1001,7 +1001,7 @@ test('AMLL TTML parser and API interception prioritize Official > AMLL > LyricAl
 				__rnpMultiplexer: { addListener() {}, removeListener() {} },
 			}),
 		};
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 			window: windowObj,
 			channel,
 			localStorage: storage,
@@ -1111,7 +1111,7 @@ test('user-configurable priority order overrides default Official > AMLL > Lyric
 	const windowObj = { fetch: origFetch, setTimeout() { return 0; }, clearTimeout() {} };
 	const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: 888 } }), subscribe() {} };
 	const channel = { call() {}, registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }) };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 		window: windowObj,
 		channel,
 		localStorage: storage,
@@ -1193,7 +1193,7 @@ test('first-use welcome modal shows once, persists welcome-seen, and supports re
 	const windowObj = { setTimeout() { return 0; }, clearTimeout() {} };
 	const store = { getState: () => ({ playing: {} }), subscribe() {} };
 	const channel = { call() {}, registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }) };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 		window: windowObj,
 		channel,
 		localStorage: storage,

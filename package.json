@@ -9,7 +9,7 @@
     "url": "https://github.com/SUlTlUS/LyricAligner.git"
   },
   "scripts": {
-    "test": "node --test test-pts.cjs test-zero-delay.cjs",
+    "test": "node --test tests/test-pts.cjs tests/test-zero-delay.cjs",
     "build": "node scripts/build.mjs"
   }
 }

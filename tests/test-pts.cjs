@@ -4,7 +4,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
-const ptsRoot = path.resolve(__dirname, '../.cache/HubertFA/pts-check');
+const ptsRoot = path.resolve(__dirname, '../../.cache/HubertFA/pts-check');
 
 async function replayTrace(traceRelPath, lines, { expectedStarts, forbiddenStarts = [] }) {
 	const trace = JSON.parse(fs.readFileSync(path.join(ptsRoot, traceRelPath), 'utf8').replace(/^\uFEFF/, ''));
@@ -29,7 +29,7 @@ async function replayTrace(traceRelPath, lines, { expectedStarts, forbiddenStart
 	let simNow = 0;
 	const submitted = [];
 	const window = { setTimeout() {}, clearTimeout() {} };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 		window,
 		channel,
 		localStorage: storage,
@@ -101,7 +101,7 @@ async function replayTrace(traceRelPath, lines, { expectedStarts, forbiddenStart
 	return submitted;
 }
 
-const hasTrace = (rel) => fs.existsSync(path.resolve(__dirname, '../.cache/HubertFA/pts-check', rel));
+const hasTrace = (rel) => fs.existsSync(path.resolve(__dirname, '../../.cache/HubertFA/pts-check', rel));
 
 test('trace 1 (pre-tweaks, PTS -973ms): both continuous lines submit with exact PCM length', { skip: !hasTrace('trace.json') }, async () => {
 	const lines = [
@@ -150,7 +150,7 @@ async function createStreamHarness(lines) {
 		},
 	};
 	const window = { setTimeout() {}, clearTimeout() {} };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 		window,
 		channel,
 		localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -267,7 +267,7 @@ test('heartbeat re-enables AudioData when stalled or waiting and avoids [0]/[1] 
 			if (entry) entry.cleared = true;
 		},
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8'), {
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
 		window,
 		channel,
 		localStorage: { getItem: () => null, setItem() {}, removeItem() {} },

@@ -167,14 +167,16 @@ class TestSeparatorAndEngines(unittest.TestCase):
         import re
         root_dir = SERVER_DIR.parent
         ver_data = json.loads((root_dir / 'version.json').read_text('utf-8'))
-        manifest_data = json.loads((root_dir / 'manifest.json').read_text('utf-8'))
-        main_js = (root_dir / 'main.js').read_text('utf-8')
+        manifest_data = json.loads((root_dir / 'src' / 'manifest.json').read_text('utf-8'))
+        dist_manifest = json.loads((root_dir / 'dist' / 'manifest.json').read_text('utf-8'))
+        main_js = (root_dir / 'src' / 'main.js').read_text('utf-8')
         m_ver = re.search(r"const PLUGIN_VERSION = '([^']+)'", main_js)
         m_api = re.search(r"const API_VERSION = (\d+)", main_js)
         self.assertIsNotNone(m_ver)
         self.assertIsNotNone(m_api)
         import server as srv
         self.assertEqual(manifest_data['version'], ver_data['pluginVersion'])
+        self.assertEqual(dist_manifest['version'], ver_data['pluginVersion'])
         self.assertEqual(m_ver.group(1), ver_data['pluginVersion'])
         self.assertEqual(int(m_api.group(1)), ver_data['apiVersion'])
         self.assertEqual(srv.SERVER_VERSION, ver_data['serverVersion'])
