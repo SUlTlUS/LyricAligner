@@ -1238,6 +1238,40 @@ test('first-use welcome modal shows once, persists welcome-seen, and supports re
 	assert.equal(api.showWelcomeModal(true), true, 'force reopen from settings must work');
 });
 
+test('sendServerHeartbeat reports plugin version to /health, updates compat, and degrades cleanly offline', async () => {
+	const requested = [];
+	const h = createHarness({
+		fetchImpl: async (url) => {
+			requested.push(String(url));
+			return {
+				ok: true,
+				json: async () => ({
+					ok: true,
+					serverVersion: '0.3.0',
+					apiVersion: 1,
+					minPluginVersion: '0.3.0',
+				}),
+			};
+		},
+	});
+	const ok = await h.api.sendServerHeartbeat(true);
+	assert.equal(ok, true);
+	assert.equal(requested.length, 1);
+	assert.ok(requested[0].includes('/health?pluginVersion='), `unexpected url: ${requested[0]}`);
+	assert.ok(requested[0].includes('apiVersion=1'), `unexpected url: ${requested[0]}`);
+	assert.equal(h.api.getCompatibility().compatible, true);
+
+	// Throttled non-force call right after should skip
+	const skipped = await h.api.sendServerHeartbeat(false);
+	assert.equal(skipped, false);
+	assert.equal(requested.length, 1);
+
+	const hOff = createHarness({
+		fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
+	});
+	assert.equal(await hOff.api.sendServerHeartbeat(true), false);
+});
+
 test('AMLL TTML duet downgrade merges alternating lines chronologically and preserves true overlaps separately', () => {
 	const { api } = createHarness();
 	const alternatingTtml = `<tt><head><metadata>

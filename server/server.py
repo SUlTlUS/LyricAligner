@@ -674,6 +674,21 @@ def _check_plugin_compat(plugin_version, api_version):
     return {'compatible': True, 'level': 'ok', 'reason': ''}
 
 
+CLIENT_OFFLINE_SEC = 65.0
+
+
+def _format_connected_plugin(info, now=None):
+    if not isinstance(info, dict):
+        return None
+    cur = time.time() if now is None else float(now)
+    snap = dict(info)
+    last_ts = float(snap.get('lastSeenTs') or 0.0)
+    stale_sec = int(max(0.0, cur - last_ts)) if last_ts > 0 else 0
+    snap['staleSec'] = stale_sec
+    snap['online'] = (last_ts > 0) and ((cur - last_ts) <= CLIENT_OFFLINE_SEC)
+    return snap
+
+
 def _record_client_info(plugin_version, api_version):
     global _CLIENT_INFO
     pv = _sanitize_meta_str(plugin_version, 32)
@@ -1088,7 +1103,7 @@ def _status_payload():
         stats = dict(_STATS)
         avg_ms = round(sum(_LATENCIES) / len(_LATENCIES), 1) if _LATENCIES else 0.0
         logs = list(_RECENT_LOGS)
-        connected_plugin = dict(_CLIENT_INFO) if _CLIENT_INFO else None
+        connected_plugin = _format_connected_plugin(_CLIENT_INFO)
         if _LATEST_PREDICT['id'] == 0:
             latest_predict = None
         else:

@@ -2846,6 +2846,27 @@
 		return true;
 	};
 
+	const SERVER_HEARTBEAT_INTERVAL_MS = 25000;
+	let lastHeartbeatAt = 0;
+
+	const sendServerHeartbeat = async (force = false) => {
+		if (!isEnabled()) return false;
+		const now = Date.now();
+		if (!force && now - lastHeartbeatAt < 10000) return false;
+		lastHeartbeatAt = now;
+		try {
+			const healthUrl = getEndpoint().replace(/\/line$/, '/health')
+				+ `?pluginVersion=${encodeURIComponent(PLUGIN_VERSION)}&apiVersion=${encodeURIComponent(API_VERSION)}`;
+			const res = await fetch(healthUrl, { cache: 'no-store' });
+			if (!res || !res.ok) return false;
+			const data = await res.json();
+			lastServerCompat = evaluateServerCompat(data);
+			return true;
+		} catch (_) {
+			return false;
+		}
+	};
+
 	window.rnpLyricAlignerBridge = {
 		version: PLUGIN_VERSION,
 		apiVersion: API_VERSION,
@@ -2853,6 +2874,7 @@
 		compareSemver,
 		evaluateServerCompat,
 		getCompatibility: () => lastServerCompat,
+		sendServerHeartbeat,
 		alignLyrics,
 		notifyExternalWordLyrics,
 		getPriorityOrder,
@@ -2892,6 +2914,24 @@
 		window.setTimeout(() => {
 			showWelcomeModal(false);
 		}, 1200);
+	}
+
+	if (typeof plugin !== 'undefined' && typeof window?.setTimeout === 'function') {
+		window.setTimeout(() => {
+			sendServerHeartbeat(true);
+		}, 1500);
+		if (typeof window?.setInterval === 'function') {
+			window.setInterval(() => {
+				if (typeof document === 'undefined' || !document.hidden) {
+					sendServerHeartbeat(false);
+				}
+			}, SERVER_HEARTBEAT_INTERVAL_MS);
+		}
+		if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+			document.addEventListener('visibilitychange', () => {
+				if (!document.hidden) sendServerHeartbeat(false);
+			});
+		}
 	}
 
 	if (typeof plugin !== 'undefined' && typeof plugin?.onConfig === 'function') {

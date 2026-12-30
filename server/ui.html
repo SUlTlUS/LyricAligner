@@ -1417,6 +1417,9 @@ const renderStatus = (data) => {
     if (!p) {
       pluginEl.textContent = `尚未检测到插件连接（最低要求 v${data.minPluginVersion || '0.3.0'}）`;
       pluginEl.style.color = '';
+    } else if (p.online === false) {
+      pluginEl.textContent = `插件 v${p.pluginVersion} 已离线（上次连接 ${p.lastSeen || '—'}）`;
+      pluginEl.style.color = 'var(--muted)';
     } else if (p.level === 'ok' || (p.compatible && !p.reason)) {
       pluginEl.textContent = `已连接插件 v${p.pluginVersion}（兼容 · ${p.lastSeen || '—'}）`;
       pluginEl.style.color = 'var(--ok)';

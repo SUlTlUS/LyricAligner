@@ -422,6 +422,21 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertIsNone(args2.port)
         self.assertFalse(args2.no_tray)
 
+    def test_connected_plugin_online_and_offline_timeout(self):
+        import server as srv
+        now = 1000.0
+        fresh = {'pluginVersion': '0.3.0', 'apiVersion': 1, 'compatible': True, 'level': 'ok', 'reason': '', 'lastSeen': '12:00:00', 'lastSeenTs': now - 10.0}
+        res_fresh = srv._format_connected_plugin(fresh, now=now)
+        self.assertTrue(res_fresh['online'])
+        self.assertEqual(res_fresh['staleSec'], 10)
+
+        stale = dict(fresh, lastSeenTs=now - srv.CLIENT_OFFLINE_SEC - 5.0)
+        res_stale = srv._format_connected_plugin(stale, now=now)
+        self.assertFalse(res_stale['online'])
+        self.assertGreater(res_stale['staleSec'], int(srv.CLIENT_OFFLINE_SEC))
+
+        self.assertIsNone(srv._format_connected_plugin(None, now=now))
+
 
 if __name__ == '__main__':
     unittest.main()
