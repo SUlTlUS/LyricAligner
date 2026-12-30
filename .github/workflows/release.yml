@@ -200,12 +200,34 @@ jobs:
 
       - name: Download previous Velopack release for deltas
         shell: pwsh
+        env:
+          TARGET_VERSION: ${{ needs.build-plugin.outputs.version }}
         run: |
-          New-Item -ItemType Directory -Path server/dist/velopack -Force | Out-Null
+          $vpkDir = 'server/dist/velopack'
+          New-Item -ItemType Directory -Path $vpkDir -Force | Out-Null
           try {
-            vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir server/dist/velopack
+            vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir $vpkDir
           } catch {
             Write-Warning "No previous Velopack release found for delta generation (normal on first Velopack release): $_"
+          }
+          $feedPath = Join-Path $vpkDir 'releases.win.json'
+          if (Test-Path -LiteralPath $feedPath) {
+            $feed = Get-Content -LiteralPath $feedPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $targetCore = [version](($env:TARGET_VERSION -replace '^v', '') -split '-', 2)[0]
+            $hasSameOrNewer = $false
+            foreach ($a in @($feed.Assets)) {
+              if (-not $a.Version) { continue }
+              $avRaw = [string]$a.Version
+              $avCore = [version](($avRaw -replace '^v', '') -split '-', 2)[0]
+              if ($avCore -ge $targetCore) {
+                $hasSameOrNewer = $true
+                Write-Warning "Downloaded release $avRaw is >= target $env:TARGET_VERSION; clearing feed for same-version rebuild."
+                break
+              }
+            }
+            if ($hasSameOrNewer) {
+              Get-ChildItem -LiteralPath $vpkDir -Force | Remove-Item -Recurse -Force
+            }
           }
 
       - name: Run server unit tests
