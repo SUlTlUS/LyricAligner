@@ -6,8 +6,13 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Release version (e.g. 0.3.1); leave empty to read from src/manifest.json'
+        required: false
+        default: ''
+        type: string
       sync_dist:
-        description: 'Commit and push updated dist/ back to branch'
+        description: 'Commit and push updated version files & dist/ back to branch'
         required: false
         default: true
         type: boolean
@@ -31,6 +36,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       asset_name: ${{ steps.meta.outputs.asset_name }}
+      has_notes: ${{ steps.meta.outputs.has_notes }}
       target_sha: ${{ steps.sync.outputs.target_sha || github.sha }}
     steps:
       - name: Checkout repository
@@ -43,14 +49,84 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Resolve metadata
+      - name: Resolve version & release notes
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          VERSION=$(node -p "require('./src/manifest.json').version")
-          NAME=$(node -p "require('./src/manifest.json').name || 'LyricAligner'")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "asset_name=${NAME}-${VERSION}.plugin" >> "$GITHUB_OUTPUT"
+          node -e '
+            const fs = require("fs");
+
+            const manifestPath = "src/manifest.json";
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+
+            const rawInput = (process.env.INPUT_VERSION || "").trim().replace(/^v/i, "");
+            let version = rawInput || String(manifest.version || "").trim();
+            if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Invalid version: "${version}"`);
+            }
+
+            if (version !== manifest.version) {
+              manifest.version = version;
+              fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+
+              const versionJson = JSON.parse(fs.readFileSync("version.json", "utf8"));
+              versionJson.pluginVersion = version;
+              versionJson.serverVersion = version;
+              fs.writeFileSync("version.json", JSON.stringify(versionJson, null, 2) + "\n", "utf8");
+
+              const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+              pkg.version = version;
+              fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n", "utf8");
+
+              const mainPath = "src/main.js";
+              const mainSrc = fs.readFileSync(mainPath, "utf8");
+              const verRe = /(const PLUGIN_VERSION = ["\x27])([^"\x27]+)(["\x27])/;
+              if (!verRe.test(mainSrc)) {
+                throw new Error("Could not find PLUGIN_VERSION constant in src/main.js");
+              }
+              fs.writeFileSync(mainPath, mainSrc.replace(verRe, `$1${version}$3`), "utf8");
+            }
+
+            let hasNotes = false;
+            if (fs.existsSync("src/whats-new.json")) {
+              const log = JSON.parse(fs.readFileSync("src/whats-new.json", "utf8"));
+              const entry = Array.isArray(log)
+                ? log.find((x) => x && String(x.version).trim() === version)
+                : null;
+              if (entry && Array.isArray(entry.changes) && entry.changes.length > 0) {
+                const tagMap = {
+                  add: "新增",
+                  fix: "修复",
+                  optimize: "优化",
+                  remove: "移除",
+                  revert: "回退",
+                };
+                const lines = [`## v${version}`, ""];
+                for (const item of entry.changes) {
+                  if (!Array.isArray(item) || item.length < 2) continue;
+                  const type = String(item[0] || "").trim();
+                  const text = String(item[1] || "").trim();
+                  const highlight = Boolean(item[2]);
+                  const label = tagMap[type] || type;
+                  if (!text) continue;
+                  lines.push(`- [${label}] ${highlight ? `**${text}**` : text}`);
+                }
+                if (lines.length > 2) {
+                  fs.writeFileSync("RELEASE_NOTES.md", lines.join("\n") + "\n", "utf8");
+                  hasNotes = true;
+                }
+              }
+            }
+
+            const name = manifest.name || "LyricAligner";
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `version=${version}\n`);
+            fs.appendFileSync(out, `tag=v${version}\n`);
+            fs.appendFileSync(out, `asset_name=${name}-${version}.plugin\n`);
+            fs.appendFileSync(out, `has_notes=${hasNotes}\n`);
+          '
 
       - name: Run plugin tests
         run: npm test
@@ -61,8 +137,9 @@ jobs:
           for f in dist/main.js dist/manifest.json dist/preview.webp; do
             test -f "$f" || { echo "Missing $f" >&2; exit 1; }
           done
+          test -f "${{ steps.meta.outputs.asset_name }}" || { echo "Missing ${{ steps.meta.outputs.asset_name }}" >&2; exit 1; }
 
-      - name: Sync dist/ back to branch
+      - name: Sync version files & dist/ back to branch
         id: sync
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_dist }}
         env:
@@ -71,9 +148,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add dist/
+          git add src/manifest.json src/main.js version.json package.json dist/
           if git diff --cached --quiet; then
-            echo "No changes to sync in dist/"
+            echo "No changes to sync"
           else
             git commit -m "chore(release): v${VERSION}"
             git push origin "HEAD:${REF_NAME}"
@@ -86,11 +163,21 @@ jobs:
           name: LyricAligner-plugin
           path: ${{ steps.meta.outputs.asset_name }}
 
+      - name: Upload release notes artifact
+        if: ${{ steps.meta.outputs.has_notes == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+
   build-server:
+    needs: build-plugin
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-plugin.outputs.target_sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -129,18 +216,33 @@ jobs:
         with:
           name: LyricAlignerServer-win64
 
+      - name: Download release notes artifact
+        if: ${{ needs.build-plugin.outputs.has_notes == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build-plugin.outputs.tag }}
           ASSET_NAME: ${{ needs.build-plugin.outputs.asset_name }}
+          HAS_NOTES: ${{ needs.build-plugin.outputs.has_notes }}
           TARGET_SHA: ${{ needs.build-plugin.outputs.target_sha }}
           PRERELEASE: ${{ inputs.prerelease || false }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET_NAME" LyricAlignerServer-win64.zip --clobber
+            if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
+              gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+            fi
           else
-            ARGS=(--title "$TAG" --target "$TARGET_SHA" --generate-notes)
+            ARGS=(--title "$TAG" --target "$TARGET_SHA")
+            if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
+              ARGS+=(--notes-file RELEASE_NOTES.md)
+            else
+              ARGS+=(--generate-notes)
+            fi
             if [ "$PRERELEASE" = "true" ]; then
               ARGS+=(--prerelease)
             fi

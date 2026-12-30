@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,7 +17,7 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  build-plugin:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,15 +34,15 @@ jobs:
       - name: Build dist & package plugin
         run: npm run build
 
-      - name: Validate dist and upload artifact
+      - name: Validate dist and plugin package
         id: pkg
         run: |
           for f in dist/main.js dist/manifest.json dist/preview.webp; do
             test -f "$f" || { echo "Missing $f" >&2; exit 1; }
           done
-          ASSET_NAME=$(node -p "const m = require('./dist/manifest.json'); `${m.name}-${m.version}.plugin`")
+          ASSET_NAME=$(node -p "const m = require('./dist/manifest.json'); m.name + '-' + m.version + '.plugin'")
           echo "asset_name=$ASSET_NAME" >> "$GITHUB_OUTPUT"
-          test -f "$ASSET_NAME" || (cd dist && zip -9 "../$ASSET_NAME" main.js manifest.json preview.webp)
+          test -f "$ASSET_NAME" || { echo "Missing $ASSET_NAME" >&2; exit 1; }
 
       - name: Upload plugin artifact
         uses: actions/upload-artifact@v4
@@ -50,8 +51,8 @@ jobs:
           path: ${{ steps.pkg.outputs.asset_name }}
           retention-days: 7
 
-  server-tests:
-    runs-on: ubuntu-latest
+  build-server:
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -61,10 +62,21 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install dependencies
+      - name: Install dependencies & PyInstaller
         run: |
           python -m pip install --upgrade pip
-          pip install -r server/requirements.txt
+          pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller
 
       - name: Run server unit tests
         run: python server/test_engines.py
+
+      - name: Build LyricAlignerServer-win64.zip
+        shell: pwsh
+        run: ./server/build_exe.ps1
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LyricAlignerServer-win64
+          path: server/dist/LyricAlignerServer-win64.zip
+          retention-days: 7
