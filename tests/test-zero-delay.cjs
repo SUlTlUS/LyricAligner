@@ -1257,6 +1257,22 @@ test('AMLL TTML duet downgrade merges alternating lines chronologically and pres
 	}
 	assert.equal(alt.amllMetaComplete, undefined, 'LA payload must remain without amllMetaComplete');
 
+	// Raw AMLL output mode preserves original duet lines, agent metadata, and multi-language translations
+	const rawAltTtml = `<tt><head><metadata>
+		<ttm:agent type="person" xml:id="v1"/>
+		<ttm:agent type="person" xml:id="v2"/>
+	</metadata></head><body><div>
+		<p begin="47.267" end="51.676" ttm:agent="v2"><span begin="47.267" end="47.451">绛</span><span begin="47.451" end="47.622">唇</span><span begin="47.674" end="48.075">点</span> <span begin="49.554" end="49.746">拂</span><span begin="49.763" end="49.924">红</span><span begin="49.924" end="50.396">纱</span><span begin="50.396" end="50.706">向</span><span begin="50.706" end="50.985">御</span><span begin="50.985" end="51.263">殿</span><span begin="51.263" end="51.676">前</span><span ttm:role="x-translation" xml:lang="zh-Hans">简体</span><span ttm:role="x-translation" xml:lang="ja">日本語</span></p>
+		<p begin="47.267" end="51.676" ttm:agent="v1"><span begin="48.286" end="48.661">柳</span><span begin="48.661" end="48.822">眉</span><span begin="48.822" end="48.996">凝</span><span begin="48.996" end="49.388">烟</span></p>
+	</div></body></tt>`;
+	const raw = api.parseTtmlToYrcPayload(rawAltTtml, { rawOutput: true });
+	assert.equal(raw.lrc.lyric.split('\n').length, 2);
+	assert.equal(raw.amllMetaComplete, true);
+	assert.deepEqual(Array.from(raw.duetTimes), [47267]);
+	assert.equal(JSON.stringify(raw.duetEntries), JSON.stringify([{ time: 47267, text: '柳眉凝烟' }]));
+	assert.equal(raw.tlyricByLang['zh-Hans'], '[00:47.267]简体');
+	assert.equal(raw.tlyricByLang['ja'], '[00:47.267]日本語');
+
 	const simultaneousTtml = `<tt><head><metadata>
 		<ttm:agent type="person" xml:id="v1"/>
 		<ttm:agent type="person" xml:id="v2"/>

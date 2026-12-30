@@ -473,6 +473,7 @@
 	const prealignNextEnabled = () => readSetting('prealign-next', 'true') !== 'false';
 	const interceptApiEnabled = () => readSetting('intercept-api', 'false') === 'true';
 	const amllEnabled = () => readSetting('amll-enabled', 'true') !== 'false';
+	const amllRawOutputEnabled = () => readSetting('amll-raw-output', 'false') === 'true';
 	const DEFAULT_PRIORITY_ORDER = ['official', 'amll', 'aligner'];
 	const PRIORITY_LABELS = {
 		official: '网易云官方逐字歌词',
@@ -2351,9 +2352,29 @@
 		return result;
 	};
 
-	const parseTtmlToYrcPayload = (ttmlXml) => {
+	const normalizeDuetText = (text) => String(text ?? '').replace(/\s+/g, '').replace(/\(/g, '（');
+
+	const parseTtmlHeadAgents = (xml) => {
+		const groupAgents = new Set(['v1000']);
+		const headMatch = String(xml ?? '').match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+		if (!headMatch) return groupAgents;
+		const agentRe = /<ttm:agent\b([^>]*)\/?\s*>/gi;
+		let m;
+		while ((m = agentRe.exec(headMatch[1])) !== null) {
+			const attrs = m[1] || '';
+			const id = getXmlAttr(attrs, 'xml:id') || getXmlAttr(attrs, 'id');
+			const type = getXmlAttr(attrs, 'type').toLowerCase();
+			if (id && (type === 'group' || type === 'other')) {
+				groupAgents.add(id);
+			}
+		}
+		return groupAgents;
+	};
+
+	const parseTtmlToYrcPayload = (ttmlXml, { rawOutput = amllRawOutputEnabled() } = {}) => {
 		const xml = String(ttmlXml ?? '');
 		if (!xml) return null;
+		const groupAgents = rawOutput ? parseTtmlHeadAgents(xml) : null;
 		const bodyMatch = xml.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
 		const bodyContent = bodyMatch ? bodyMatch[1] : xml;
 		const rawEntries = [];
@@ -2368,19 +2389,40 @@
 			const lineBegin = pBegin ?? words[0].time;
 			const last = words[words.length - 1];
 			const lineEnd = pEnd ?? (last.time + last.duration);
-			rawEntries.push({ lineBegin, lineEnd, words, translations, romans });
+			rawEntries.push({
+				lineBegin,
+				lineEnd,
+				words,
+				translations,
+				romans,
+				agent: getXmlAttr(attrs, 'ttm:agent'),
+			});
 		}
 		if (!rawEntries.length) return null;
 
-		const entries = downgradeDuetParagraphs(rawEntries);
+		const entries = rawOutput ? rawEntries : downgradeDuetParagraphs(rawEntries);
 		const yrcLines = [];
 		const lrcLines = [];
 		const tlyricByLang = new Map();
 		const romalrcLines = [];
+		const duetTimes = [];
+		const duetEntries = [];
+		let primaryAgent = '';
 		for (const entry of entries) {
-			const { lineBegin, lineEnd, words, translations, romans } = entry;
+			const { lineBegin, lineEnd, words, translations, romans, agent } = entry;
 			const lineDuration = Math.max(0, lineEnd - lineBegin);
 			const plain = words.map((w) => w.word).join('').trim();
+			if (rawOutput && agent && !groupAgents.has(agent)) {
+				if (!primaryAgent) {
+					primaryAgent = agent;
+				} else if (agent !== primaryAgent) {
+					duetTimes.push(lineBegin);
+					duetEntries.push({
+						time: lineBegin,
+						text: normalizeDuetText(plain),
+					});
+				}
+			}
 			yrcLines.push(`[${lineBegin},${lineDuration}]${words.map((w) => `(${w.time},${w.duration},0)${formatWordText(w.word)}`).join('')}`);
 			const ts = formatLrcTimestamp(lineBegin);
 			lrcLines.push(`${ts}${plain}`);
@@ -2401,6 +2443,13 @@
 			}
 		}
 		if (!yrcLines.length) return null;
+		let tlyricByLangObj = null;
+		if (rawOutput && tlyricByLang.size > 0) {
+			tlyricByLangObj = {};
+			for (const [k, lines] of tlyricByLang.entries()) {
+				tlyricByLangObj[k] = lines.join('\n');
+			}
+		}
 		const pickTlyric = () => {
 			for (const pref of ['zh-Hans', 'zh-CN', 'zh', 'zh-Hant', 'zh-TW', '']) {
 				if (tlyricByLang.has(pref)) return tlyricByLang.get(pref).join('\n');
@@ -2413,7 +2462,11 @@
 			yrc: { lyric: yrcLines.join('\n') },
 			lrc: { lyric: lrcLines.join('\n') },
 			...(tlyric ? { tlyric: { lyric: tlyric } } : {}),
+			...(tlyricByLangObj ? { tlyricByLang: tlyricByLangObj } : {}),
 			...(romalrcLines.length ? { romalrc: { lyric: romalrcLines.join('\n') } } : {}),
+			...(rawOutput && duetTimes.length ? { duetTimes } : {}),
+			...(rawOutput && duetEntries.length ? { duetEntries } : {}),
+			...(rawOutput ? { amllMetaComplete: true } : {}),
 			source: { name: 'AMLL TTML DB' },
 		};
 	};
@@ -2430,8 +2483,10 @@
 		const id = String(songId ?? '').trim();
 		const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
 		if (!/^[1-9]\d*$/.test(id) || !fn) return null;
-		if (amllTtmlCache.has(id)) return amllTtmlCache.get(id);
-		if (amllInFlight.has(id)) return amllInFlight.get(id);
+		const rawOutput = amllRawOutputEnabled();
+		const cacheKey = `${id}:${rawOutput ? 'raw' : 'std'}`;
+		if (amllTtmlCache.has(cacheKey)) return amllTtmlCache.get(cacheKey);
+		if (amllInFlight.has(cacheKey)) return amllInFlight.get(cacheKey);
 		const job = (async () => {
 			for (const tpl of mirrors) {
 				if (signal?.aborted) return null;
@@ -2448,13 +2503,13 @@
 				try {
 					const res = await fn(url, controller ? { signal: controller.signal } : undefined);
 					if (res?.status === 404) {
-						setAmllCache(id, null);
+						setAmllCache(cacheKey, null);
 						return null;
 					}
 					if (!res?.ok) continue;
 					const xml = await res.text();
-					const payload = parseTtmlToYrcPayload(xml);
-					setAmllCache(id, payload);
+					const payload = parseTtmlToYrcPayload(xml, { rawOutput });
+					setAmllCache(cacheKey, payload);
 					return payload;
 				} catch (_) {
 					if (signal?.aborted) return null;
@@ -2465,11 +2520,11 @@
 			}
 			return null;
 		})();
-		amllInFlight.set(id, job);
+		amllInFlight.set(cacheKey, job);
 		try {
 			return await job;
 		} finally {
-			amllInFlight.delete(id);
+			amllInFlight.delete(cacheKey);
 		}
 	};
 
@@ -2487,12 +2542,29 @@
 			|| data?.ytlrc?.lyric?.trim() || data?.ttlrc?.lyric?.trim());
 		const hasRoma = Boolean((typeof data.romalrc === 'string' ? data.romalrc : data?.romalrc?.lyric)?.trim()
 			|| data?.yromalrc?.lyric?.trim());
+		const isRawAmll = Boolean(amllPayload.amllMetaComplete);
+		const useAmllTlyric = Boolean(amllPayload.tlyric?.lyric) && (!hasTlyric || (isRawAmll && allowOverrideOfficial));
+		const useAmllRoma = Boolean(amllPayload.romalrc?.lyric) && (!hasRoma || (isRawAmll && allowOverrideOfficial));
 		const patched = {
 			...data,
 			yrc: isPlainCloud ? amllPayload.yrc.lyric : { version: 1, lyric: amllPayload.yrc.lyric },
 			...(!hasLrc && amllPayload.lrc?.lyric ? { lrc: isPlainCloud ? amllPayload.lrc.lyric : amllPayload.lrc } : {}),
-			...(!hasTlyric && amllPayload.tlyric?.lyric ? { tlyric: isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric } : {}),
-			...(!hasRoma && amllPayload.romalrc?.lyric ? { romalrc: isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc } : {}),
+			...(useAmllTlyric
+				? {
+					tlyric: isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric,
+					...(isRawAmll && amllPayload.tlyricByLang ? { tlyricByLang: amllPayload.tlyricByLang } : {}),
+					...(isRawAmll && allowOverrideOfficial ? { ytlrc: undefined, ttlrc: undefined } : {}),
+				}
+				: {}),
+			...(useAmllRoma
+				? {
+					romalrc: isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc,
+					...(isRawAmll && allowOverrideOfficial ? { yromalrc: undefined } : {}),
+				}
+				: {}),
+			...(isRawAmll && amllPayload.duetTimes ? { duetTimes: amllPayload.duetTimes } : {}),
+			...(isRawAmll && amllPayload.duetEntries ? { duetEntries: amllPayload.duetEntries } : {}),
+			...(isRawAmll ? { amllMetaComplete: true } : {}),
 			source: { name: 'AMLL TTML DB' },
 		};
 		return { data: patched, modified: true };
@@ -3149,6 +3221,16 @@
 						activeInterceptAbort?.abort();
 						activeInterceptAbort = null;
 					}
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+				}
+			));
+			coreGroup.appendChild(makeToggleCard(
+				'输出原版 AMLL 歌词（不降级对唱）',
+				'默认自动将 AMLL 对唱歌词降级合并为普通逐字歌词，兼容不支持左右对唱的插件；开启后保留 AMLL 原始分段与对唱/多译文信息。',
+				amllRawOutputEnabled(),
+				(checked) => {
+					writeSetting('amll-raw-output', checked);
+					amllTtmlCache.clear();
 					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
 				}
 			));
