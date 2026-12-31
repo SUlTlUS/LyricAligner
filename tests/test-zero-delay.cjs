@@ -1132,25 +1132,25 @@ test('user-configurable priority order overrides default Official > AMLL > Lyric
 	const api = windowObj.rnpLyricAlignerBridge;
 	const lyricUrl = 'https://music.163.com/api/song/lyric/v1?id=888';
 
-	assert.deepEqual([...api.getPriorityOrder()], ['official', 'amll', 'aligner']);
+	assert.deepEqual([...api.getPriorityOrder()], ['official', 'amll', 'kugou', 'qq', 'aligner']);
 
 	// 1. AMLL ahead of Official -> overrides official YRC with AMLL
 	api.setPriorityOrder(['amll', 'official', 'aligner']);
-	assert.deepEqual([...api.getPriorityOrder()], ['amll', 'official', 'aligner']);
+	assert.deepEqual([...api.getPriorityOrder()], ['amll', 'official', 'aligner', 'kugou', 'qq']);
 	const jAmll = await (await windowObj.fetch(lyricUrl)).json();
 	assert.equal(amllFetches, 1);
 	assert.equal(jAmll.source.name, 'AMLL TTML DB');
 
 	// 2. LyricAligner ahead of Official & AMLL -> overrides official YRC without calling AMLL
 	api.setPriorityOrder(['aligner', 'official', 'amll']);
-	assert.deepEqual([...api.getPriorityOrder()], ['aligner', 'official', 'amll']);
+	assert.deepEqual([...api.getPriorityOrder()], ['aligner', 'official', 'amll', 'kugou', 'qq']);
 	const jAligner = await (await windowObj.fetch(lyricUrl)).json();
 	assert.equal(amllFetches, 1, 'must not call AMLL when aligner wins first');
 	assert.equal(jAligner.source.name, 'LyricAligner(音素)');
 
 	// 3. Invalid / partial order normalizes safely
 	api.setPriorityOrder(['amll', 'bogus']);
-	assert.deepEqual([...api.getPriorityOrder()], ['amll', 'official', 'aligner']);
+	assert.deepEqual([...api.getPriorityOrder()], ['amll', 'official', 'kugou', 'qq', 'aligner']);
 });
 
 test('first-use welcome modal shows once, persists welcome-seen, and supports reopen', () => {
@@ -1322,4 +1322,210 @@ test('AMLL TTML duet downgrade merges alternating lines chronologically and pres
 	assert.ok(ts1 > ts0, `expected strictly increasing line timestamps (${ts0} < ${ts1})`);
 	assert.equal(parseYrcWords(simLines[0]).map((w) => w.text).join(''), '乙和');
 	assert.equal(parseYrcWords(simLines[1]).map((w) => w.text).join(''), '甲唱');
+});
+
+test('pure-JS Kugou KRC and QQ QRC decrypt, parse, score, and skip local aligner on hit', async () => {
+	const zlib = require('node:zlib');
+	const storage = { 'hubertfa-lyrics-enabled': 'true' };
+	const windowObj = {
+		setTimeout: () => 0,
+		clearTimeout: () => {},
+		setInterval: () => 0,
+		clearInterval: () => {},
+	};
+	const store = {
+		subscribe: () => () => {},
+		getState: () => ({
+			playing: {
+				trackFileType: 'online',
+				resourceTrackId: '123456',
+				curTrack: {
+					id: 123456,
+					name: '夜曲',
+					artists: [{ name: '周杰伦' }],
+					duration: 226000,
+				},
+			},
+			playList: { list: [] },
+		}),
+	};
+	const krcKey = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
+	const makeKrcBase64 = (text) => {
+		const deflated = zlib.deflateSync(Buffer.from(text, 'utf8'));
+		const buf = Buffer.alloc(4 + deflated.length);
+		buf.write('krc1', 0, 'ascii');
+		for (let i = 0; i < deflated.length; i++) {
+			buf[4 + i] = deflated[i] ^ krcKey[i & 15];
+		}
+		return buf.toString('base64');
+	};
+
+	const langJson = JSON.stringify({
+		content: [
+			{ type: 1, lyricContent: [['翻译一'], ['翻译二']] },
+			{ type: 0, lyricContent: [['ni ', 'hao'], ['shi ', 'jie']] },
+		],
+	});
+	const sampleKrc = [
+		`[language:${Buffer.from(langJson, 'utf8').toString('base64')}]`,
+		'[1000,2000]<0,500,0>你<500,1500,0>好',
+		'[3500,2500]<0,1000,0>世<1000,1500,0>界',
+	].join('\n');
+	// Note: [language:...] comes AFTER lines in real KRC files; put lines first to match real KRC
+	const realOrderKrc = [
+		'[1000,2000]<0,500,0>你<500,1500,0>好',
+		'[3500,2500]<0,1000,0>世<1000,1500,0>界',
+		`[language:${Buffer.from(langJson, 'utf8').toString('base64')}]`,
+	].join('\n');
+	const krcB64 = makeKrcBase64(realOrderKrc);
+
+	let alignerServerCalls = 0;
+	let mockMode = 'kugou';
+	let qqHex = '';
+
+	const sandboxFetch = async (url, init) => {
+		const u = String(url);
+		if (u.startsWith('http://127.0.0.1:')) {
+			alignerServerCalls += 1;
+			throw new Error('offline');
+		}
+		if (u.includes('lyrics.kugou.com/search')) {
+			if (mockMode !== 'kugou') return { ok: true, json: async () => ({ candidates: [] }) };
+			return {
+				ok: true,
+				json: async () => ({
+					candidates: [
+						{ id: '999', accesskey: 'abc', song: '夜曲 (Live)', singer: '周杰伦', duration: 226000 },
+						{ id: '111', accesskey: 'xyz', song: '夜曲', singer: '周杰伦', duration: 226500 },
+					],
+				}),
+			};
+		}
+		if (u.includes('lyrics.kugou.com/download')) {
+			assert.ok(u.includes('id=111'), `expected studio match id=111, got ${u}`);
+			return { ok: true, json: async () => ({ content: krcB64 }) };
+		}
+		if (u.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+			const body = JSON.parse(init?.body || '{}');
+			if (body?.req?.method === 'DoSearchForQQMusicDesktop') {
+				if (mockMode !== 'qq') return { ok: true, json: async () => ({ req: { data: { body: { song: { list: [] } } } } }) };
+				return {
+					ok: true,
+					json: async () => ({
+						req: {
+							data: {
+								body: {
+									song: {
+										list: [{ id: 888, mid: 'MID888', name: '夜曲', singer: [{ name: '周杰伦' }], interval: 226 }],
+									},
+								},
+							},
+						},
+					}),
+				};
+			}
+			if (body?.req?.method === 'GetPlayLyricInfo') {
+				return {
+					ok: true,
+					json: async () => ({
+						req: { data: { lyric: qqHex, trans: '', roma: '' } },
+					}),
+				};
+			}
+		}
+		return { ok: false, status: 404 };
+	};
+
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		console,
+		URL,
+		Event,
+		AbortController,
+		DecompressionStream,
+		TextDecoder,
+		atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: sandboxFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+
+	// 1. Kugou KRC decrypt + parse (including [language:...] translation & romaji)
+	const decryptedKrc = await api.decryptKrcBytes(Buffer.from(krcB64, 'base64'));
+	assert.equal(decryptedKrc, realOrderKrc);
+	const parsedKrc = api.parseKrcToYrcPayload(decryptedKrc);
+	assert.equal(parsedKrc.source.name, '酷狗 KRC');
+	assert.equal(parsedKrc.yrc.lyric, '[1000,2000](1000,500,0)你(1500,1500,0)好\n[3500,2500](3500,1000,0)世(4500,1500,0)界');
+	assert.equal(parsedKrc.tlyric.lyric, '[00:01.000]翻译一\n[00:03.500]翻译二');
+	assert.equal(parsedKrc.romalrc.lyric, '[00:01.000]ni hao\n[00:03.500]shi jie');
+
+	// Verify incomplete ordering fails gracefully
+	assert.equal(api.parseKrcToYrcPayload(sampleKrc).tlyric, undefined);
+
+	// 2. QQ QRC 3DES round-trip + XML unescape + parse
+	const sampleQrcXml = '<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[1000,2000]你(1000,500)好(1500,1500)&#10;[3500,2500]A&amp;B(3500,1000)！(4500,1500)"/></LyricInfo></QrcInfos>';
+	const qrcDeflated = zlib.deflateSync(Buffer.from(sampleQrcXml, 'utf8'));
+	const paddedLen = Math.ceil(qrcDeflated.length / 8) * 8;
+	const padded = new Uint8Array(paddedLen);
+	padded.set(qrcDeflated);
+	const qrcEnc = api.des3QrcTransform(padded, false);
+	qqHex = api.bytesToHex(qrcEnc);
+
+	const decryptedQrc = await api.decryptQrcHex(qqHex);
+	assert.ok(decryptedQrc.includes('LyricContent='), 'decrypted QRC must contain XML LyricContent');
+	const parsedQrc = api.parseQrcToYrcPayload(decryptedQrc);
+	assert.equal(parsedQrc.source.name, 'QQ QRC');
+	assert.equal(parsedQrc.yrc.lyric, '[1000,2000](1000,500,0)你(1500,1500,0)好\n[3500,2500](3500,1000,0)A&B(4500,1500,0)！');
+
+	// 3. Candidate scoring rejects huge duration drift and prefers studio over Live
+	assert.equal(
+		api.scoreExternalTrackCandidate({ title: '夜曲', artists: ['周杰伦'], durationMs: 226000 }, { title: '夜曲', artist: '周杰伦', durationMs: 260000 }),
+		0,
+	);
+	assert.ok(
+		api.scoreExternalTrackCandidate({ title: '夜曲', artists: ['周杰伦'], durationMs: 226000 }, { title: '夜曲', artist: '周杰伦', durationMs: 226500 })
+		> api.scoreExternalTrackCandidate({ title: '夜曲', artists: ['周杰伦'], durationMs: 226000 }, { title: '夜曲 (Live)', artist: '周杰伦', durationMs: 226000 }),
+	);
+
+	// 4. alignLyrics hits Kugou KRC first and skips local aligner / phoneme prediction
+	mockMode = 'kugou';
+	const updatesKg = [];
+	const resKg = await api.alignLyrics({
+		songId: '123456',
+		lines: [{ time: 1000, duration: 2000, originalLyric: '你好' }],
+		onUpdate: (u) => updatesKg.push(u),
+	});
+	assert.equal(resKg.source.name, '酷狗 KRC');
+	assert.equal(updatesKg.length, 1);
+	assert.equal(alignerServerCalls, 0, 'must skip local server when Kugou KRC hits');
+
+	// 5. Clear cache, switch mock to QQ QRC -> hits QQ QRC
+	api.clearCache();
+	mockMode = 'qq';
+	const updatesQq = [];
+	const resQq = await api.alignLyrics({
+		songId: '123456',
+		lines: [{ time: 1000, duration: 2000, originalLyric: '你好' }],
+		onUpdate: (u) => updatesQq.push(u),
+	});
+	assert.equal(resQq.source.name, 'QQ QRC');
+	assert.equal(updatesQq.length, 1);
+	assert.equal(alignerServerCalls, 0, 'must skip local server when QQ QRC hits');
 });

@@ -474,10 +474,13 @@
 	const interceptApiEnabled = () => readSetting('intercept-api', 'false') === 'true';
 	const amllEnabled = () => readSetting('amll-enabled', 'true') !== 'false';
 	const amllRawOutputEnabled = () => readSetting('amll-raw-output', 'false') === 'true';
-	const DEFAULT_PRIORITY_ORDER = ['official', 'amll', 'aligner'];
+	const crossPlatformEnabled = () => readSetting('cross-platform-enabled', 'true') !== 'false';
+	const DEFAULT_PRIORITY_ORDER = ['official', 'amll', 'kugou', 'qq', 'aligner'];
 	const PRIORITY_LABELS = {
 		official: '网易云官方逐字歌词',
 		amll: 'AMLL TTML 歌词库',
+		kugou: '酷狗音乐（KRC 逐字）',
+		qq: 'QQ 音乐（QRC 逐字）',
 		aligner: 'LyricAligner（模型 / 音素）',
 	};
 	const normalizePriorityOrder = (raw) => {
@@ -1464,6 +1467,38 @@
 			&& lines.some((l) => Array.isArray(l?.dynamicLyric) && l.dynamicLyric.length > 1)) {
 			stopStream();
 			return null;
+		}
+		if (crossPlatformEnabled() && !_fromIntercept) {
+			const prePlatforms = prioOrder.slice(0, alignerRank).filter((k) => k === 'kugou' || k === 'qq');
+			if (prePlatforms.length > 0) {
+				const trackMeta = getTrackMetaForFallback(songIdStr, rawLyrics);
+				if (trackMeta?.title) {
+					for (const plat of prePlatforms) {
+						if (signal?.aborted) return null;
+						const extPayload = plat === 'kugou'
+							? await fetchKugouKrcLyrics(trackMeta, { signal })
+							: await fetchQqQrcLyrics(trackMeta, { signal });
+						if (signal?.aborted) return null;
+						if (extPayload?.yrc?.lyric) {
+							stopStream();
+							cancelPrealign();
+							if (songIdStr) notifyExternalWordLyrics(songIdStr, extPayload.source?.name || plat);
+							const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
+							const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
+							const emitPayload = {
+								yrc: extPayload.yrc,
+								...(extPayload.lrc?.lyric ? { lrc: extPayload.lrc } : {}),
+								...(!hasExistingT && extPayload.tlyric?.lyric ? { tlyric: extPayload.tlyric } : {}),
+								...(!hasExistingR && extPayload.romalrc?.lyric ? { romalrc: extPayload.romalrc } : {}),
+								source: extPayload.source,
+							};
+							showStatus(`已命中 ${extPayload.source?.name || plat} 逐字歌词`);
+							onUpdate?.(emitPayload);
+							return emitPayload;
+						}
+					}
+				}
+			}
 		}
 		if (songIdStr) skippedWordLyricSongs.delete(songIdStr);
 		if (!_fromIntercept && songId != null) {
@@ -2528,6 +2563,700 @@
 		}
 	};
 
+	// --- Clean-room MIT Kugou KRC & QQ Music QRC cross-platform word-by-word fallback ---
+	const EXTERNAL_PLATFORM_TIMEOUT_MS = 4500;
+	const EXTERNAL_PLATFORM_CACHE_MAX = 120;
+	const externalPlatformCache = new Map();
+	const externalPlatformInFlight = new Map();
+
+	const setExternalPlatformCache = (key, value) => {
+		if (!key) return;
+		if (externalPlatformCache.has(key)) externalPlatformCache.delete(key);
+		externalPlatformCache.set(key, value);
+		while (externalPlatformCache.size > EXTERNAL_PLATFORM_CACHE_MAX) {
+			const oldest = externalPlatformCache.keys().next().value;
+			externalPlatformCache.delete(oldest);
+		}
+	};
+
+	const hexToBytes = (hex) => {
+		const clean = String(hex ?? '').replace(/\s+/g, '');
+		if (!clean || clean.length % 2 !== 0 || /[^0-9a-fA-F]/.test(clean)) {
+			throw new Error('invalid hex');
+		}
+		const out = new Uint8Array(clean.length / 2);
+		for (let i = 0; i < out.length; i++) {
+			out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+		}
+		return out;
+	};
+
+	const bytesToHex = (bytes) => {
+		let s = '';
+		for (let i = 0; i < bytes.length; i++) {
+			s += bytes[i].toString(16).padStart(2, '0');
+		}
+		return s;
+	};
+
+	const decodeUtf8Bytes = (bytes) => {
+		if (typeof TextDecoder === 'function') {
+			return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+		}
+		let bin = '';
+		for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+		return decodeURIComponent(escape(bin));
+	};
+
+	const inflateZlib = async (bytes) => {
+		if (typeof DecompressionStream === 'function') {
+			const stream = new DecompressionStream('deflate');
+			const writer = stream.writable.getWriter();
+			writer.write(bytes).catch(() => {});
+			writer.close().catch(() => {});
+			const reader = stream.readable.getReader();
+			const chunks = [];
+			let total = 0;
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					if (value && value.byteLength) {
+						chunks.push(value);
+						total += value.byteLength;
+					}
+				}
+			} catch (err) {
+				// 3DES/ECB zero-padded blocks (e.g. QQ QRC) leave 1-7 trailing bytes after zlib EOS.
+				if (total === 0 || !/trailing junk|extra data/i.test(String(err?.message || err?.code || ''))) {
+					throw err;
+				}
+			}
+			const out = new Uint8Array(total);
+			let offset = 0;
+			for (const chunk of chunks) {
+				out.set(chunk, offset);
+				offset += chunk.byteLength;
+			}
+			return decodeUtf8Bytes(out);
+		}
+		throw new Error('DecompressionStream unavailable');
+	};
+
+	// Reuse formatLrcTimestamp(ms) -> "[mm:ss.mmm]" defined above for AMLL TTML parsing.
+
+	// Standard KRC 16-byte XOR key
+	const KRC_XOR_KEY = new Uint8Array([
+		64, 71, 97, 119, 94, 50, 116, 71,
+		81, 54, 49, 45, 206, 210, 110, 105,
+	]);
+
+	const decryptKrcBytes = async (rawBytes) => {
+		const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes || 0);
+		if (bytes.length <= 4) throw new Error('krc too short');
+		if (bytes[0] !== 0x6b || bytes[1] !== 0x72 || bytes[2] !== 0x63 || bytes[3] !== 0x31) {
+			throw new Error('invalid krc header');
+		}
+		const payload = new Uint8Array(bytes.length - 4);
+		for (let i = 0; i < payload.length; i++) {
+			payload[i] = bytes[i + 4] ^ KRC_XOR_KEY[i & 15];
+		}
+		return inflateZlib(payload);
+	};
+
+	const parseKrcToYrcPayload = (krcText) => {
+		const text = String(krcText ?? '').replace(/^\uFEFF/, '');
+		if (!text.trim()) return null;
+		const lines = text.split(/\r?\n/);
+		const yrcLines = [];
+		const lrcLines = [];
+		const lineStarts = [];
+		let tlyric = null;
+		let romalrc = null;
+
+		for (const rawLine of lines) {
+			const line = rawLine.trim();
+			if (!line) continue;
+			const langMatch = line.match(/^\[language:([^\]]+)\]$/i);
+			if (langMatch) {
+				try {
+					const jsonStr = decodeUtf8Bytes(decodeBase64Bytes(langMatch[1].trim()));
+					const langObj = JSON.parse(jsonStr);
+					const items = Array.isArray(langObj?.content) ? langObj.content : [];
+					for (const item of items) {
+						const rows = Array.isArray(item?.lyricContent) ? item.lyricContent : [];
+						if (!rows.length) continue;
+						const built = [];
+						for (let i = 0; i < rows.length; i++) {
+							const cells = Array.isArray(rows[i]) ? rows[i] : [rows[i]];
+							const txt = cells.map((c) => String(c ?? '')).join('').trim();
+							if (!txt || i >= lineStarts.length) continue;
+							built.push(`${formatLrcTimestamp(lineStarts[i])}${txt}`);
+						}
+						if (built.length > 0) {
+							if (Number(item?.type) === 1 && !tlyric) tlyric = { version: 1, lyric: built.join('\n') };
+							else if (Number(item?.type) === 0 && !romalrc) romalrc = { version: 1, lyric: built.join('\n') };
+						}
+					}
+				} catch (_) {}
+				continue;
+			}
+			const headMatch = line.match(/^\[(\d+),(\d+)\](.*)$/);
+			if (!headMatch) continue;
+			const lineStart = Number(headMatch[1]);
+			const lineDur = Math.max(0, Number(headMatch[2]));
+			const body = headMatch[3] || '';
+			if (!Number.isFinite(lineStart) || !body) continue;
+
+			const wordRe = /<(\d+),(\d+),\d+>([^<]*)/g;
+			let m;
+			const yrcTokens = [];
+			let plainText = '';
+			while ((m = wordRe.exec(body)) !== null) {
+				const wOff = Number(m[1]);
+				const wDur = Math.max(0, Number(m[2]));
+				const wText = m[3];
+				if (!wText) continue;
+				const absStart = lineStart + (Number.isFinite(wOff) ? wOff : 0);
+				yrcTokens.push(`(${absStart},${wDur},0)${wText}`);
+				plainText += wText;
+			}
+			if (yrcTokens.length === 0) continue;
+			lineStarts.push(lineStart);
+			yrcLines.push(`[${lineStart},${lineDur}]${yrcTokens.join('')}`);
+			if (plainText.trim()) {
+				lrcLines.push(`${formatLrcTimestamp(lineStart)}${plainText}`);
+			}
+		}
+
+		if (yrcLines.length === 0) return null;
+		return {
+			yrc: { version: 1, lyric: yrcLines.join('\n') },
+			...(lrcLines.length > 0 ? { lrc: { version: 1, lyric: lrcLines.join('\n') } } : {}),
+			...(tlyric ? { tlyric } : {}),
+			...(romalrc ? { romalrc } : {}),
+			source: { name: '酷狗 KRC', externalAligner: true },
+		};
+	};
+
+	// Clean-room standard FIPS 46-3 DES + 3-key Triple-DES (ECB) for QQ Music QRC decryption
+	const DES_IP = [
+		58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4,
+		62,54,46,38,30,22,14,6, 64,56,48,40,32,24,16,8,
+		57,49,41,33,25,17,9,1,  59,51,43,35,27,19,11,3,
+		61,53,45,37,29,21,13,5, 63,55,47,39,31,23,15,7,
+	];
+	const DES_FP = [
+		40,8,48,16,56,24,64,32, 39,7,47,15,55,23,63,31,
+		38,6,46,14,54,22,62,30, 37,5,45,13,53,21,61,29,
+		36,4,44,12,52,20,60,28, 35,3,43,11,51,19,59,27,
+		34,2,42,10,50,18,58,26, 33,1,41,9,49,17,57,25,
+	];
+	const DES_E = [
+		32,1,2,3,4,5,    4,5,6,7,8,9,     8,9,10,11,12,13,  12,13,14,15,16,17,
+		16,17,18,19,20,21, 20,21,22,23,24,25, 24,25,26,27,28,29, 28,29,30,31,32,1,
+	];
+	const DES_P = [
+		16,7,20,21, 29,12,28,17, 1,15,23,26, 5,18,31,10,
+		2,8,24,14,  32,27,3,9,   19,13,30,6, 22,11,4,25,
+	];
+	const DES_PC1 = [
+		57,49,41,33,25,17,9,  1,58,50,42,34,26,18,
+		10,2,59,51,43,35,27,  19,11,3,60,52,44,36,
+		63,55,47,39,31,23,15, 7,62,54,46,38,30,22,
+		14,6,61,53,45,37,29,  21,13,5,28,20,12,4,
+	];
+	const DES_PC2 = [
+		14,17,11,24,1,5,  3,28,15,6,21,10,
+		23,19,12,4,26,8,  16,7,27,20,13,2,
+		41,52,31,37,47,55, 30,40,51,45,33,48,
+		44,49,39,56,34,53, 46,42,50,36,29,32,
+	];
+	const DES_SHIFTS = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+	const DES_SBOX = [
+		[14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7, 0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8, 4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0, 15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+		[15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10, 3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5, 0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15, 13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+		[10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8, 13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1, 13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7, 1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+		[7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15, 13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9, 10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4, 3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14],
+		[2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9, 14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6, 4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14, 11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+		[12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11, 10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8, 9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6, 4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+		[4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1, 13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6, 1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2, 6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+		[13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7, 1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2, 7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8, 2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11],
+	];
+
+	const getBit = (bytes, pos1) => {
+		const idx = pos1 - 1;
+		return (bytes[idx >> 3] >> (7 - (idx & 7))) & 1;
+	};
+	const permuteBits = (srcBytes, table) => {
+		const out = new Uint8Array(Math.ceil(table.length / 8));
+		for (let i = 0; i < table.length; i++) {
+			if (getBit(srcBytes, table[i])) {
+				out[i >> 3] |= 1 << (7 - (i & 7));
+			}
+		}
+		return out;
+	};
+	const desSubkeys = (key8) => {
+		const k56 = permuteBits(key8, DES_PC1);
+		let c = ((k56[0] << 20) | (k56[1] << 12) | (k56[2] << 4) | (k56[3] >> 4)) & 0x0fffffff;
+		let d = (((k56[3] & 0x0f) << 24) | (k56[4] << 16) | (k56[5] << 8) | k56[6]) & 0x0fffffff;
+		const subkeys = [];
+		const cd = new Uint8Array(7);
+		for (let r = 0; r < 16; r++) {
+			const sh = DES_SHIFTS[r];
+			c = ((c << sh) | (c >>> (28 - sh))) & 0x0fffffff;
+			d = ((d << sh) | (d >>> (28 - sh))) & 0x0fffffff;
+			cd[0] = (c >>> 20) & 0xff;
+			cd[1] = (c >>> 12) & 0xff;
+			cd[2] = (c >>> 4) & 0xff;
+			cd[3] = ((c & 0x0f) << 4) | ((d >>> 24) & 0x0f);
+			cd[4] = (d >>> 16) & 0xff;
+			cd[5] = (d >>> 8) & 0xff;
+			cd[6] = d & 0xff;
+			subkeys.push(permuteBits(cd, DES_PC2));
+		}
+		return subkeys;
+	};
+	const desBlock = (block8, subkeys, decrypt) => {
+		const ip = permuteBits(block8, DES_IP);
+		const l = ip.slice(0, 4);
+		const r = ip.slice(4, 8);
+		const sOut = new Uint8Array(4);
+		for (let round = 0; round < 16; round++) {
+			const k = subkeys[decrypt ? 15 - round : round];
+			const er = permuteBits(r, DES_E);
+			for (let i = 0; i < 6; i++) er[i] ^= k[i];
+			sOut.fill(0);
+			for (let s = 0; s < 8; s++) {
+				const bitStart = s * 6 + 1;
+				const b0 = getBit(er, bitStart);
+				const b1 = getBit(er, bitStart + 1);
+				const b2 = getBit(er, bitStart + 2);
+				const b3 = getBit(er, bitStart + 3);
+				const b4 = getBit(er, bitStart + 4);
+				const b5 = getBit(er, bitStart + 5);
+				const row = (b0 << 1) | b5;
+				const col = (b1 << 3) | (b2 << 2) | (b3 << 1) | b4;
+				const val = DES_SBOX[s][row * 16 + col];
+				if ((s & 1) === 0) sOut[s >> 1] |= val << 4;
+				else sOut[s >> 1] |= val;
+			}
+			const f = permuteBits(sOut, DES_P);
+			for (let i = 0; i < 4; i++) {
+				const prevR = r[i];
+				r[i] = l[i] ^ f[i];
+				l[i] = prevR;
+			}
+		}
+		const preFp = new Uint8Array(8);
+		preFp.set(r, 0);
+		preFp.set(l, 4);
+		return permuteBits(preFp, DES_FP);
+	};
+
+	const QRC_DES_KEY_BYTES = new Uint8Array(
+		Array.from('!@#)(*$%123ZXC!@!@#)(NHL', (ch) => ch.charCodeAt(0))
+	);
+	const QRC_SUBKEYS_1 = desSubkeys(QRC_DES_KEY_BYTES.slice(0, 8));
+	const QRC_SUBKEYS_2 = desSubkeys(QRC_DES_KEY_BYTES.slice(8, 16));
+	const QRC_SUBKEYS_3 = desSubkeys(QRC_DES_KEY_BYTES.slice(16, 24));
+
+	const des3QrcTransform = (bytes, decrypt) => {
+		const len = bytes.length - (bytes.length % 8);
+		const out = new Uint8Array(len);
+		for (let i = 0; i < len; i += 8) {
+			const blk = bytes.slice(i, i + 8);
+			const res = decrypt
+				? desBlock(desBlock(desBlock(blk, QRC_SUBKEYS_1, true), QRC_SUBKEYS_2, false), QRC_SUBKEYS_3, true)
+				: desBlock(desBlock(desBlock(blk, QRC_SUBKEYS_3, false), QRC_SUBKEYS_2, true), QRC_SUBKEYS_1, false);
+			out.set(res, i);
+		}
+		return out;
+	};
+
+	const decryptQrcHex = async (hexStr) => {
+		const enc = hexToBytes(hexStr);
+		const dec = des3QrcTransform(enc, true);
+		return inflateZlib(dec);
+	};
+
+	const unescapeXmlEntities = (s) => String(s ?? '')
+		.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+		.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+		.replace(/&([a-zA-Z]+);/g, (m, k) => XML_ENTITY_MAP[k] ?? m);
+
+	const parseQrcToYrcPayload = (qrcRaw, { transText = '', romaText = '' } = {}) => {
+		let text = String(qrcRaw ?? '').replace(/^\uFEFF/, '');
+		if (!text.trim()) return null;
+		const xmlMatch = text.match(/LyricContent="([\s\S]*?)"/);
+		if (xmlMatch) {
+			text = unescapeXmlEntities(xmlMatch[1]);
+		}
+		const yrcLines = [];
+		const lrcLines = [];
+		for (const rawLine of text.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			const head = line.match(/^\[(\d+),(\d+)\](.*)$/);
+			if (!head) continue;
+			const lineStart = Number(head[1]);
+			const lineDur = Math.max(0, Number(head[2]));
+			const body = head[3] || '';
+			if (!Number.isFinite(lineStart) || !body) continue;
+
+			const wordRe = /([^(]*?)\((\d+),(\d+)\)/g;
+			let m;
+			const yrcTokens = [];
+			let plainText = '';
+			while ((m = wordRe.exec(body)) !== null) {
+				const wText = m[1];
+				const wStart = Number(m[2]);
+				const wDur = Math.max(0, Number(m[3]));
+				if (!wText) continue;
+				yrcTokens.push(`(${wStart},${wDur},0)${wText}`);
+				plainText += wText;
+			}
+			if (yrcTokens.length === 0) continue;
+			yrcLines.push(`[${lineStart},${lineDur}]${yrcTokens.join('')}`);
+			if (plainText.trim()) {
+				lrcLines.push(`${formatLrcTimestamp(lineStart)}${plainText}`);
+			}
+		}
+		if (yrcLines.length === 0) return null;
+		const cleanTrans = String(transText ?? '').trim();
+		const cleanRoma = String(romaText ?? '').trim();
+		return {
+			yrc: { version: 1, lyric: yrcLines.join('\n') },
+			...(lrcLines.length > 0 ? { lrc: { version: 1, lyric: lrcLines.join('\n') } } : {}),
+			...(cleanTrans ? { tlyric: { version: 1, lyric: cleanTrans } } : {}),
+			...(cleanRoma ? { romalrc: { version: 1, lyric: cleanRoma } } : {}),
+			source: { name: 'QQ QRC', externalAligner: true },
+		};
+	};
+
+	const normalizeMatchText = (s) => String(s ?? '')
+		.toLowerCase()
+		.replace(/[\u3000\s]+/g, ' ')
+		.replace(/[()（）【】\[\]「」『』·\-—_.,!?;:'"’‘“”]/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+
+	const VERSION_TAG_RE = /\b(live|remix|dj|instrumental|karaoke|cover|demo|acoustic|inst)\b|伴奏|现场|翻唱/i;
+
+	const scoreExternalTrackCandidate = (query, candidate) => {
+		const qTitle = normalizeMatchText(query?.title);
+		const cTitle = normalizeMatchText(candidate?.title);
+		if (!qTitle || !cTitle) return 0;
+
+		const qDur = Number(query?.durationMs) || 0;
+		const cDur = Number(candidate?.durationMs) || 0;
+		if (qDur > 0 && cDur > 0 && Math.abs(qDur - cDur) > 10000) return 0;
+
+		let score = 0;
+		if (cTitle === qTitle) {
+			score += 60;
+		} else if (cTitle.includes(qTitle) || qTitle.includes(cTitle)) {
+			score += 35;
+		} else {
+			return 0;
+		}
+
+		const qArtists = (Array.isArray(query?.artists) ? query.artists : [query?.artist])
+			.map((a) => normalizeMatchText(a))
+			.filter(Boolean);
+		const cArtists = (Array.isArray(candidate?.artists) ? candidate.artists : [candidate?.artist])
+			.map((a) => normalizeMatchText(a))
+			.filter(Boolean);
+		if (qArtists.length > 0 && cArtists.length > 0) {
+			const cJoined = cArtists.join(' ');
+			const hit = qArtists.some((qa) => cArtists.some((ca) => ca === qa || ca.includes(qa) || qa.includes(ca)) || cJoined.includes(qa));
+			if (hit) score += 25;
+		} else if (qArtists.length === 0) {
+			score += 10;
+		}
+
+		if (qDur > 0 && cDur > 0) {
+			const diff = Math.abs(qDur - cDur);
+			if (diff <= 2000) score += 15;
+			else if (diff <= 5000) score += 8;
+		}
+
+		const qTag = VERSION_TAG_RE.test(String(query?.title ?? ''));
+		const cTag = VERSION_TAG_RE.test(String(candidate?.title ?? ''));
+		if (qTag !== cTag) score -= 25;
+
+		return Math.max(0, score);
+	};
+
+	const getTrackMetaForFallback = (songId, rawLyrics) => {
+		const playing = getStore()?.getState?.()?.playing;
+		const track = playing?.curTrack || playing?.originFromTrack?.track || playing?.originFromTrack || null;
+		const playingId = playing?.resourceTrackId || playing?.originFromTrack?.lrcid || playing?.originFromTrack?.track?.tid || track?.id;
+		const idMatches = !songId || !playingId || String(playingId) === String(songId);
+
+		const title = String(
+			(idMatches ? (track?.name || track?.title || playing?.title) : '')
+			|| rawLyrics?.songName
+			|| rawLyrics?.title
+			|| ''
+		).trim();
+
+		let artists = [];
+		if (idMatches && track) {
+			if (Array.isArray(track.artists)) {
+				artists = track.artists.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
+			} else if (Array.isArray(track.ar)) {
+				artists = track.ar.map((a) => a?.name || '').filter(Boolean);
+			} else if (typeof track.artist === 'string' && track.artist.trim()) {
+				artists = [track.artist.trim()];
+			}
+		}
+		if (!artists.length && Array.isArray(rawLyrics?.artists)) {
+			artists = rawLyrics.artists.map((a) => String(a || '').trim()).filter(Boolean);
+		}
+		const rawDur = idMatches ? (track?.duration || track?.dt || playing?.duration || 0) : 0;
+		const durationMs = Number(rawDur) > 0 ? Number(rawDur) : (Number(rawLyrics?.durationMs) || 0);
+		return { title, artists, durationMs };
+	};
+
+	const makeExternalCacheKey = (platform, meta) => {
+		const t = normalizeMatchText(meta?.title);
+		if (!t) return '';
+		const a = (Array.isArray(meta?.artists) ? meta.artists : [meta?.artist])
+			.map((x) => normalizeMatchText(x)).filter(Boolean).sort().join(',');
+		const d = Math.round((Number(meta?.durationMs) || 0) / 1000);
+		return `${platform}:${t}|${a}|${d}`;
+	};
+
+	const fetchWithTimeout = async (fn, url, init, signal, timeoutMs) => {
+		const controller = typeof AbortController === 'function' ? new AbortController() : null;
+		const onAbort = () => controller?.abort();
+		if (controller && signal) {
+			if (signal.aborted) controller.abort();
+			else signal.addEventListener('abort', onAbort, { once: true });
+		}
+		const timer = (controller && typeof setTimeout === 'function')
+			? setTimeout(() => controller.abort(), timeoutMs)
+			: null;
+		try {
+			return await fn(url, controller ? { ...(init || {}), signal: controller.signal } : init);
+		} finally {
+			if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+			signal?.removeEventListener?.('abort', onAbort);
+		}
+	};
+
+	const fetchKugouKrcLyrics = async (meta, { signal, fetchImpl, timeoutMs = EXTERNAL_PLATFORM_TIMEOUT_MS } = {}) => {
+		const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+		const title = String(meta?.title ?? '').trim();
+		if (!title || !fn) return null;
+		const cacheKey = makeExternalCacheKey('kugou', meta);
+		if (cacheKey && externalPlatformCache.has(cacheKey)) return externalPlatformCache.get(cacheKey);
+		if (cacheKey && externalPlatformInFlight.has(cacheKey)) return externalPlatformInFlight.get(cacheKey);
+
+		const job = (async () => {
+			try {
+				const artists = Array.isArray(meta?.artists) ? meta.artists.filter(Boolean) : [];
+				const keyword = [title, artists[0] || ''].filter(Boolean).join(' ').trim();
+				const durMs = Number(meta?.durationMs) || 0;
+				const searchUrl = `https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(keyword)}${durMs > 0 ? `&duration=${Math.round(durMs)}` : ''}`;
+				const searchRes = await fetchWithTimeout(fn, searchUrl, { method: 'GET' }, signal, timeoutMs);
+				if (!searchRes?.ok) return null;
+				const searchJson = await searchRes.json();
+				const candidates = Array.isArray(searchJson?.candidates) ? searchJson.candidates : [];
+				let best = null;
+				let bestScore = 0;
+				for (const c of candidates) {
+					const s = scoreExternalTrackCandidate(meta, {
+						title: c?.song || '',
+						artist: c?.singer || '',
+						durationMs: Number(c?.duration) || 0,
+					});
+					if (s > bestScore) {
+						bestScore = s;
+						best = c;
+					}
+				}
+				if (!best || bestScore < 45 || !best.id || !best.accesskey) {
+					setExternalPlatformCache(cacheKey, null);
+					return null;
+				}
+				const dlUrl = `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(best.id)}&accesskey=${encodeURIComponent(best.accesskey)}&fmt=krc&charset=utf8`;
+				const dlRes = await fetchWithTimeout(fn, dlUrl, { method: 'GET' }, signal, timeoutMs);
+				if (!dlRes?.ok) return null;
+				const dlJson = await dlRes.json();
+				if (!dlJson?.content) {
+					setExternalPlatformCache(cacheKey, null);
+					return null;
+				}
+				const krcText = await decryptKrcBytes(decodeBase64Bytes(String(dlJson.content).trim()));
+				const payload = parseKrcToYrcPayload(krcText);
+				setExternalPlatformCache(cacheKey, payload);
+				return payload;
+			} catch (_) {
+				if (signal?.aborted) return null;
+				return null;
+			}
+		})();
+
+		if (cacheKey) externalPlatformInFlight.set(cacheKey, job);
+		try {
+			return await job;
+		} finally {
+			if (cacheKey) externalPlatformInFlight.delete(cacheKey);
+		}
+	};
+
+	const decodeOptionalQqExtraText = async (raw) => {
+		const s = String(raw ?? '').trim();
+		if (!s) return '';
+		if (s.includes('[0')) return s;
+		if (/^[0-9a-fA-F]{16,}$/.test(s) && s.length % 16 === 0) {
+			try { return await decryptQrcHex(s); } catch (_) {}
+		}
+		try {
+			return decodeUtf8Bytes(decodeBase64Bytes(s));
+		} catch (_) {
+			return '';
+		}
+	};
+
+	const fetchQqQrcLyrics = async (meta, { signal, fetchImpl, timeoutMs = EXTERNAL_PLATFORM_TIMEOUT_MS } = {}) => {
+		const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+		const title = String(meta?.title ?? '').trim();
+		if (!title || !fn) return null;
+		const cacheKey = makeExternalCacheKey('qq', meta);
+		if (cacheKey && externalPlatformCache.has(cacheKey)) return externalPlatformCache.get(cacheKey);
+		if (cacheKey && externalPlatformInFlight.has(cacheKey)) return externalPlatformInFlight.get(cacheKey);
+
+		const job = (async () => {
+			try {
+				const artists = Array.isArray(meta?.artists) ? meta.artists.filter(Boolean) : [];
+				const query = [title, artists[0] || ''].filter(Boolean).join(' ').trim();
+				const searchBody = {
+					comm: { ct: '19', cv: '1859', uin: '0' },
+					req: {
+						method: 'DoSearchForQQMusicDesktop',
+						module: 'music.search.SearchCgiService',
+						param: { grp: 1, num_per_page: 5, page_num: 1, query, search_type: 0 },
+					},
+				};
+				const searchRes = await fetchWithTimeout(
+					fn,
+					'https://u.y.qq.com/cgi-bin/musicu.fcg',
+					{
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(searchBody),
+					},
+					signal,
+					timeoutMs,
+				);
+				if (!searchRes?.ok) return null;
+				const searchJson = await searchRes.json();
+				const songs = Array.isArray(searchJson?.req?.data?.body?.song?.list)
+					? searchJson.req.data.body.song.list
+					: [];
+				let best = null;
+				let bestScore = 0;
+				for (const item of songs) {
+					const s = scoreExternalTrackCandidate(meta, {
+						title: item?.name || item?.title || '',
+						artists: Array.isArray(item?.singer) ? item.singer.map((a) => a?.name || '').filter(Boolean) : [],
+						durationMs: (Number(item?.interval) || 0) * 1000,
+					});
+					if (s > bestScore) {
+						bestScore = s;
+						best = item;
+					}
+				}
+				const songId = Number(best?.id) || 0;
+				const songMid = String(best?.mid || '').trim();
+				if (!best || bestScore < 45 || (!songId && !songMid)) {
+					setExternalPlatformCache(cacheKey, null);
+					return null;
+				}
+				const lyricBody = {
+					comm: { ct: '19', cv: '1859', uin: '0' },
+					req: {
+						method: 'GetPlayLyricInfo',
+						module: 'music.musichallSong.PlayLyricInfo',
+						param: {
+							songID: songId,
+							songMID: songMid,
+							qrc: 1,
+							trans: 1,
+							roma: 1,
+							crypt: 1,
+						},
+					},
+				};
+				const lrcRes = await fetchWithTimeout(
+					fn,
+					'https://u.y.qq.com/cgi-bin/musicu.fcg',
+					{
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(lyricBody),
+					},
+					signal,
+					timeoutMs,
+				);
+				if (!lrcRes?.ok) return null;
+				const lrcJson = await lrcRes.json();
+				const data = lrcJson?.req?.data || {};
+				const rawQrc = String(data.lyric || '').trim();
+				if (!rawQrc) {
+					setExternalPlatformCache(cacheKey, null);
+					return null;
+				}
+				const qrcText = rawQrc.includes('LyricContent=') || rawQrc.startsWith('[')
+					? rawQrc
+					: await decryptQrcHex(rawQrc);
+				const transText = await decodeOptionalQqExtraText(data.trans);
+				const romaText = await decodeOptionalQqExtraText(data.roma);
+				const payload = parseQrcToYrcPayload(qrcText, { transText, romaText });
+				setExternalPlatformCache(cacheKey, payload);
+				return payload;
+			} catch (_) {
+				if (signal?.aborted) return null;
+				return null;
+			}
+		})();
+
+		if (cacheKey) externalPlatformInFlight.set(cacheKey, job);
+		try {
+			return await job;
+		} finally {
+			if (cacheKey) externalPlatformInFlight.delete(cacheKey);
+		}
+	};
+
+	const mergeExternalWordPayloadIntoApiResponse = (data, payload, { allowOverrideOfficial = false } = {}) => {
+		if (!data || typeof data !== 'object' || !payload?.yrc?.lyric) {
+			return { data, modified: false };
+		}
+		const existingYrc = typeof data.yrc === 'string' ? data.yrc : data?.yrc?.lyric;
+		if (!allowOverrideOfficial && typeof existingYrc === 'string' && existingYrc.trim()) {
+			return { data, modified: false };
+		}
+		const isPlainCloud = typeof data.lrc === 'string';
+		const hasLrc = Boolean((isPlainCloud ? data.lrc : data?.lrc?.lyric)?.trim());
+		const hasTlyric = Boolean((typeof data.tlyric === 'string' ? data.tlyric : data?.tlyric?.lyric)?.trim()
+			|| data?.ytlrc?.lyric?.trim() || data?.ttlrc?.lyric?.trim());
+		const hasRoma = Boolean((typeof data.romalrc === 'string' ? data.romalrc : data?.romalrc?.lyric)?.trim()
+			|| data?.yromalrc?.lyric?.trim());
+		const patched = {
+			...data,
+			yrc: isPlainCloud ? payload.yrc.lyric : { version: 1, lyric: payload.yrc.lyric },
+			...(!hasLrc && payload.lrc?.lyric ? { lrc: isPlainCloud ? payload.lrc.lyric : payload.lrc } : {}),
+			...(!hasTlyric && payload.tlyric?.lyric ? { tlyric: isPlainCloud ? payload.tlyric.lyric : payload.tlyric } : {}),
+			...(!hasRoma && payload.romalrc?.lyric ? { romalrc: isPlainCloud ? payload.romalrc.lyric : payload.romalrc } : {}),
+			source: payload.source || { name: 'External', externalAligner: true },
+		};
+		return { data: patched, modified: true };
+	};
+
 	const mergeAmllIntoApiResponse = (data, amllPayload, { allowOverrideOfficial = false } = {}) => {
 		if (!data || typeof data !== 'object' || !amllPayload?.yrc?.lyric) {
 			return { data, modified: false };
@@ -2607,6 +3336,24 @@
 									}
 								}
 							}
+						} else if (src === 'kugou' || src === 'qq') {
+							if (crossPlatformEnabled() && songId) {
+								const meta = getTrackMetaForFallback(songId, json);
+								if (meta?.title) {
+									const ext = src === 'kugou'
+										? await fetchKugouKrcLyrics(meta, { fetchImpl: origFetch })
+										: await fetchQqQrcLyrics(meta, { fetchImpl: origFetch });
+									if (ext?.yrc?.lyric) {
+										notifyExternalWordLyrics(songId, ext.source?.name || src);
+										const merged = mergeExternalWordPayloadIntoApiResponse(json, ext, { allowOverrideOfficial: true });
+										if (merged.modified) {
+											patched = merged.data;
+											modified = true;
+											break;
+										}
+									}
+								}
+							}
 						} else if (src === 'aligner') {
 							const injected = injectYrcIntoApiResponse(url, json, { allowOverrideOfficial: true });
 							if (injected.modified) {
@@ -2676,6 +3423,24 @@
 											}
 										} else if (rawFetch) {
 											fetchAmllTtmlLyrics(songId, { fetchImpl: rawFetch }).catch(() => {});
+										}
+									}
+								} else if (src === 'kugou' || src === 'qq') {
+									if (crossPlatformEnabled() && songId) {
+										const meta = getTrackMetaForFallback(songId, json);
+										const ck = makeExternalCacheKey(src, meta);
+										if (ck && externalPlatformCache.has(ck)) {
+											const hit = externalPlatformCache.get(ck);
+											if (hit?.yrc?.lyric) {
+												notifyExternalWordLyrics(songId, hit.source?.name || src);
+												result = mergeExternalWordPayloadIntoApiResponse(json, hit, { allowOverrideOfficial: true });
+												if (result?.modified) break;
+											}
+										} else if (meta?.title && rawFetch) {
+											(src === 'kugou'
+												? fetchKugouKrcLyrics(meta, { fetchImpl: rawFetch })
+												: fetchQqQrcLyrics(meta, { fetchImpl: rawFetch })
+											).catch(() => {});
 										}
 									}
 								} else if (src === 'aligner') {
@@ -2887,6 +3652,15 @@
 		injectYrcIntoApiResponse,
 		parseTtmlToYrcPayload,
 		fetchAmllTtmlLyrics,
+		decryptKrcBytes,
+		parseKrcToYrcPayload,
+		decryptQrcHex,
+		parseQrcToYrcPayload,
+		des3QrcTransform,
+		bytesToHex,
+		scoreExternalTrackCandidate,
+		fetchKugouKrcLyrics,
+		fetchQqQrcLyrics,
 		clearLegacyCache,
 		getCacheStats,
 		clearCache: () => {
@@ -2895,6 +3669,7 @@
 			showStatus('缓存已清空');
 			songYrcCache.clear();
 			amllTtmlCache.clear();
+			externalPlatformCache.clear();
 			for (const key of Object.keys(localStorage)) {
 				if (key.startsWith(STORAGE_PREFIX + 'timing-')) localStorage.removeItem(key);
 			}
@@ -3271,6 +4046,17 @@
 				(checked) => {
 					writeSetting('amll-raw-output', checked);
 					amllTtmlCache.clear();
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+				}
+			));
+
+			coreGroup.appendChild(makeToggleCard(
+				'跨平台逐字歌词回退（酷狗 / QQ）',
+				'纯前端按歌名/歌手/时长匹配并解密酷狗 KRC 与 QQ QRC 逐字歌词，无需启动本地服务端；命中后跳过本地对齐。',
+				crossPlatformEnabled(),
+				(checked) => {
+					writeSetting('cross-platform-enabled', checked);
+					skippedWordLyricSongs.clear();
 					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
 				}
 			));
