@@ -1277,6 +1277,11 @@ test('sendServerHeartbeat reports plugin version to /health, updates compat, and
 		fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
 	});
 	assert.equal(await hOff.api.sendServerHeartbeat(true), false);
+
+	const hErr = createHarness({
+		fetchImpl: async () => ({ ok: false, status: 503 }),
+	});
+	assert.equal(await hErr.api.sendServerHeartbeat(true), false);
 });
 
 test('AMLL TTML duet downgrade merges alternating lines chronologically and preserves true overlaps separately', () => {

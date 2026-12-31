@@ -5101,6 +5101,15 @@
 		}
 	};
 
+	const serverHealthListeners = new Set();
+	const notifyServerHealth = (data) => {
+		for (const fn of serverHealthListeners) {
+			try {
+				fn(data);
+			} catch (_) {}
+		}
+	};
+
 	const sendServerHeartbeat = async (force = false) => {
 		if (!isEnabled()) return false;
 		const now = Date.now();
@@ -5110,12 +5119,16 @@
 			const healthUrl = getEndpoint().replace(/\/line$/, '/health')
 				+ `?pluginVersion=${encodeURIComponent(PLUGIN_VERSION)}&apiVersion=${encodeURIComponent(API_VERSION)}`;
 			const res = await fetch(healthUrl, { cache: 'no-store' });
-			if (!res || !res.ok) return false;
+			if (!res || !res.ok) {
+				notifyServerHealth(null);
+				return false;
+			}
 			const data = await res.json();
 			lastServerCompat = evaluateServerCompat(data);
 			if (typeof data?.executablePath === 'string' && /\.exe$/i.test(data.executablePath.trim()) && !getServerExePath()) {
 				writeSetting('server-exe-path', data.executablePath.trim());
 			}
+			notifyServerHealth(data);
 			const pending = data?.pendingCacheDeletes;
 			if (pending && Number(pending.seq) > 0) {
 				try {
@@ -5144,6 +5157,7 @@
 			}
 			return true;
 		} catch (_) {
+			notifyServerHealth(null);
 			return false;
 		}
 	};
@@ -5521,6 +5535,8 @@
 			const healthBadge = document.createElement('span');
 			healthBadge.className = 'hfa-badge';
 			healthBadge.textContent = '检测服务中…';
+			healthBadge.style.cursor = 'pointer';
+			healthBadge.title = '点击立即刷新服务状态';
 			titleWrap.append(titleEl, verBadge, healthBadge);
 
 			const headerActions = document.createElement('div');
@@ -5984,6 +6000,7 @@
 			launchBtn.addEventListener('click', () => {
 				if (tryAutoLaunchServer({ force: true })) {
 					window.setTimeout(() => probeHealth(), 2500);
+					window.setTimeout(() => probeHealth(), 5500);
 				} else {
 					showStatus('无法启动服务端，请检查程序路径');
 				}
@@ -5996,45 +6013,86 @@
 			cols.append(pluginGroup, serverGroup);
 			wrap.appendChild(cols);
 
+			let lastHealthOnline = null;
+			let healthProbeInFlight = false;
+			const syncServerCfgInputs = () => {
+				const cfgUrl = getEndpoint().replace(/\/line$/, '/api/config');
+				return fetch(cfgUrl, { cache: 'no-store' })
+					.then((r) => (r.ok ? r.json() : null))
+					.then((cfgData) => {
+						const c = cfgData?.engineConfig;
+						if (!c) return;
+						engineSelect.value = c.engine || 'auto';
+						if (vocalCheckbox) vocalCheckbox.checked = Boolean(c.vocalSeparation);
+						if (hideTrayCheckbox && typeof c.hideTrayIcon === 'boolean') hideTrayCheckbox.checked = c.hideTrayIcon;
+					})
+					.catch(() => {});
+			};
+			const applyHealthData = (d) => {
+				if (!d) {
+					lastHealthOnline = false;
+					healthBadge.className = 'hfa-badge off';
+					healthBadge.textContent = '服务未连接';
+					healthBadge.title = '点击立即刷新服务状态';
+					return;
+				}
+				const compat = evaluateServerCompat(d);
+				lastServerCompat = compat;
+				if (typeof d?.executablePath === 'string' && /\.exe$/i.test(d.executablePath.trim()) && !exeInput.value.trim()) {
+					exeInput.value = d.executablePath.trim();
+				}
+				if (compat.level === 'incompatible') {
+					healthBadge.className = 'hfa-badge off';
+					healthBadge.textContent = `版本不兼容 · ${compat.reason}`;
+					healthBadge.title = `${compat.reason}（点击立即刷新）`;
+					if (lastHealthOnline !== true) showStatus(compat.reason);
+				} else if (compat.level === 'warn') {
+					healthBadge.className = 'hfa-badge';
+					healthBadge.textContent = `服务在线（旧版）· Align v${d.alignVersion || '?'}`;
+					healthBadge.title = `${compat.reason}（点击立即刷新）`;
+				} else {
+					healthBadge.className = 'hfa-badge ok';
+					healthBadge.textContent = `服务在线 · v${compat.serverVersion || '?'} · API v${compat.apiVersion ?? '?'} · Align v${d.alignVersion || '?'}`;
+					healthBadge.title = '点击立即刷新服务状态';
+				}
+				lastHealthOnline = true;
+			};
 			const probeHealth = () => {
+				if (healthProbeInFlight) return;
+				healthProbeInFlight = true;
 				const healthUrl = getEndpoint().replace(/\/line$/, '/health')
 					+ `?pluginVersion=${encodeURIComponent(PLUGIN_VERSION)}&apiVersion=${encodeURIComponent(API_VERSION)}`;
-				const cfgUrl = getEndpoint().replace(/\/line$/, '/api/config');
 				fetch(healthUrl, { cache: 'no-store' })
 					.then((r) => (r.ok ? r.json() : Promise.reject()))
 					.then((d) => {
-						const compat = evaluateServerCompat(d);
-						lastServerCompat = compat;
-						if (compat.level === 'incompatible') {
-							healthBadge.className = 'hfa-badge off';
-							healthBadge.textContent = `版本不兼容 · ${compat.reason}`;
-							healthBadge.title = compat.reason;
-							showStatus(compat.reason);
-						} else if (compat.level === 'warn') {
-							healthBadge.className = 'hfa-badge';
-							healthBadge.textContent = `服务在线（旧版）· Align v${d.alignVersion || '?'}`;
-							healthBadge.title = compat.reason;
-						} else {
-							healthBadge.className = 'hfa-badge ok';
-							healthBadge.textContent = `服务在线 · v${compat.serverVersion || '?'} · API v${compat.apiVersion ?? '?'} · Align v${d.alignVersion || '?'}`;
-							healthBadge.title = '';
-						}
-						return fetch(cfgUrl, { cache: 'no-store' })
-							.then((r) => (r.ok ? r.json() : null))
-							.then((cfgData) => {
-								const c = cfgData?.engineConfig;
-								if (!c) return;
-								engineSelect.value = c.engine || 'auto';
-								if (vocalCheckbox) vocalCheckbox.checked = Boolean(c.vocalSeparation);
-								if (hideTrayCheckbox && typeof c.hideTrayIcon === 'boolean') hideTrayCheckbox.checked = c.hideTrayIcon;
-							})
-							.catch(() => {});
+						applyHealthData(d);
+						return syncServerCfgInputs();
 					})
 					.catch(() => {
-						healthBadge.className = 'hfa-badge off';
-						healthBadge.textContent = '服务未连接';
+						applyHealthData(null);
+					})
+					.finally(() => {
+						healthProbeInFlight = false;
 					});
 			};
+			healthBadge.addEventListener('click', () => probeHealth());
+			serverHealthListeners.add((d) => {
+				const wasOffline = lastHealthOnline !== true;
+				applyHealthData(d);
+				if (d && wasOffline) syncServerCfgInputs();
+			});
+			if (typeof window?.setInterval === 'function') {
+				window.setInterval(() => {
+					if (wrap.isConnected && (typeof document === 'undefined' || !document.hidden)) {
+						probeHealth();
+					}
+				}, 5000);
+			}
+			if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+				document.addEventListener('visibilitychange', () => {
+					if (!document.hidden && wrap.isConnected) probeHealth();
+				});
+			}
 			probeHealth();
 			probeSourcesAvailability();
 
