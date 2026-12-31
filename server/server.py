@@ -64,8 +64,8 @@ VERSION_MANIFEST_PATH = (
 
 def _load_version_manifest():
     defaults = {
-        'pluginVersion': '0.4.0',
-        'serverVersion': '0.4.0',
+        'pluginVersion': '0.4.1',
+        'serverVersion': '0.4.1',
         'apiVersion': 1,
         'minServerVersion': '0.3.0',
         'minPluginVersion': '0.3.0',
@@ -84,7 +84,7 @@ def _load_version_manifest():
 
 
 _VERSION_MANIFEST = _load_version_manifest()
-SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.0')).strip() or '0.4.0'
+SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.1')).strip() or '0.4.1'
 PLUGIN_VERSION = SERVER_VERSION
 API_VERSION = int(_VERSION_MANIFEST.get('apiVersion', 1) or 1)
 MIN_PLUGIN_VERSION = str(_VERSION_MANIFEST.get('minPluginVersion', '0.3.0')).strip() or '0.3.0'
@@ -1139,7 +1139,7 @@ def _status_payload():
 
 
 @lru_cache(maxsize=1500)
-def infer(path, modified, start, length, text, lang, engine_mode, vocal_sep, vocal_model, is_rap):
+def infer(path, modified, start, length, text, lang, engine_mode, vocal_sep, vocal_model, is_rap, en_syllables=True):
     pcm = subprocess.check_output([
         'ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file',
         '-ss', str(start / 1000), '-i', path, '-t', str(length / 1000),
@@ -1149,7 +1149,7 @@ def infer(path, modified, start, length, text, lang, engine_mode, vocal_sep, voc
     if wave.size < 13230 or np.max(np.abs(wave)) < 0.001:
         return [], 'hubertfa', False
     with _INFER_LOCK:
-        return engine_manager.align_audio(wave, text, start, length, lang=lang, is_rap=is_rap)
+        return engine_manager.align_audio(wave, text, start, length, lang=lang, is_rap=is_rap, en_syllables=en_syllables)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1573,6 +1573,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError()
                 payload = json.loads(body)
                 lang = payload.get('lang', 'zh')
+                en_syllables = bool(payload.get('enSyllables', True))
                 items = payload.get('lines')
                 if lang not in ('zh', 'ja', 'en', 'auto') or not isinstance(items, list) or not 1 <= len(items) <= 300:
                     raise ValueError()
@@ -1589,7 +1590,7 @@ class Handler(BaseHTTPRequestHandler):
                             or re.search(r'[\x00-\x1f\x7f]', text)
                             or not re.search(r'[\u3040-\u30ff\u3400-\u9fffA-Za-z]', text)):
                         continue
-                    spans = predict_line(text, start, length, lang=lang)
+                    spans = predict_line(text, start, length, lang=lang, en_syllables=en_syllables)
                     if spans:
                         total_tokens += len(spans)
                         out.append([idx, spans])
@@ -1620,6 +1621,7 @@ class Handler(BaseHTTPRequestHandler):
             start, length, text = (job[k] for k in ('start', 'length', 'text'))
             lang = job.get('lang', 'zh')
             is_rap = bool(job.get('isRap', False))
+            en_syllables = bool(job.get('enSyllables', True))
             if (lang not in SUPPORTED_LANGS
                     or not isinstance(text, str)
                     or not 1 <= len(text) <= 300
@@ -1639,7 +1641,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     with _INFER_LOCK:
                         result, used_engine, vocal_used = engine_manager.align_audio(
-                            resample_poly(samples, 147, 160), text, start, length, lang=lang, is_rap=is_rap
+                            resample_poly(samples, 147, 160), text, start, length,
+                            lang=lang, is_rap=is_rap, en_syllables=en_syllables
                         )
             else:
                 path = job['path']
@@ -1657,6 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
                     bool(cfg['vocalSeparation']),
                     cfg.get('vocalModel', ''),
                     is_rap,
+                    en_syllables,
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000
             _sync_active_predict_line(start, text, result=result, lang=lang, elapsed_ms=elapsed_ms)

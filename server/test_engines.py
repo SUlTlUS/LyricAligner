@@ -438,5 +438,38 @@ class TestSeparatorAndEngines(unittest.TestCase):
         self.assertIsNone(srv._format_connected_plugin(None, now=now))
 
 
+class EnglishSyllableTests(unittest.TestCase):
+    def test_split_en_word_to_syllables(self):
+        import align_runtime
+        self.assertEqual(align_runtime.split_en_word_to_syllables('beautiful'), ['beau', 'ti', 'ful'])
+        self.assertEqual(align_runtime.split_en_word_to_syllables('Beautiful'), ['Beau', 'ti', 'ful'])
+        self.assertEqual(align_runtime.split_en_word_to_syllables('tomorrow'), ['to', 'mor', 'row'])
+        self.assertEqual(align_runtime.split_en_word_to_syllables('through'), ['through'])
+        self.assertEqual(align_runtime.split_en_word_to_syllables('the'), ['the'])
+        self.assertEqual(align_runtime.split_en_word_to_syllables("don't"), ["don't"])
+
+    def test_align_en_word_syllables_exact_and_mismatch(self):
+        import align_runtime
+        # Exact K == M (3 ortho, 3 phoneme nuclei)
+        beau_phs = ['en/b', 'en/y', 'en/uw', 'en/t', 'en/ah', 'en/f', 'en/ah', 'en/l']
+        aligned = align_runtime._align_en_word_syllables('beautiful', 0, beau_phs)
+        self.assertEqual([t[2] for t in aligned], ['beau', 'ti', 'ful'])
+        self.assertEqual(''.join(t[2] for t in aligned), 'beautiful')
+        self.assertEqual(aligned[0][0], 0)
+        self.assertEqual(aligned[-1][1], len('beautiful'))
+        self.assertEqual([p for t in aligned for p in t[3]], beau_phs)
+
+        # Mismatch K != M (3 ortho, 2 phoneme nuclei -> merges shortest ortho pair)
+        mismatched = align_runtime._align_en_word_syllables('memory', 5, ['en/m', 'en/eh', 'en/m', 'en/iy'])
+        self.assertEqual(''.join(t[2] for t in mismatched), 'memory')
+        self.assertEqual(len(mismatched), 2)
+        self.assertEqual(mismatched[0][0], 5)
+        self.assertEqual(mismatched[-1][1], 5 + len('memory'))
+
+        # Single-syllable word stays intact
+        single = align_runtime._align_en_word_syllables('night', 0, ['en/n', 'en/ay', 'en/t'])
+        self.assertEqual(single, [(0, 5, 'night', ['en/n', 'en/ay', 'en/t'])])
+
+
 if __name__ == '__main__':
     unittest.main()

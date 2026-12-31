@@ -196,9 +196,10 @@
 
 	const formatWordText = (word) => String(word ?? '').replace(/\(/g, '（');
 
-	const buildAlignedLineSpans = (originalText, alignedChars) => {
+	const buildAlignedLineSpans = (originalText, alignedChars, { expandEnSyllables } = {}) => {
 		const raw = String(originalText ?? '');
 		if (!Array.isArray(alignedChars) || alignedChars.length === 0) return null;
+		const shouldExpandEn = expandEnSyllables !== undefined ? Boolean(expandEnSyllables) : enSyllablesEnabled();
 
 		const hasCharOffsets = alignedChars.every(
 			(item) => Number.isFinite(Number(item?.start_char)) && Number.isFinite(Number(item?.end_char))
@@ -216,7 +217,42 @@
 				const piece = raw.slice(sc, ec);
 				const startMs = Math.max(0, Math.round(Number(item.start_ms) || 0));
 				const endMs = Math.max(startMs + 1, Math.round(Number(item.end_ms) || startMs + 1));
-				if (spans.length === 0) {
+				const isStandaloneEnWord = shouldExpandEn
+					&& (sc === 0 || !/[A-Za-z]/.test(raw[sc - 1]))
+					&& (ec === raw.length || !/[A-Za-z]/.test(raw[ec]))
+					&& /^[A-Za-z]+(?:'[A-Za-z]+)*$/.test(piece);
+				const sylParts = isStandaloneEnWord ? splitEnglishWordToSyllables(piece) : null;
+				if (sylParts && sylParts.length > 1 && (endMs - startMs) >= sylParts.length) {
+					const weights = sylParts.map((p) => getEnSyllableWeight(p));
+					const totalW = weights.reduce((acc, v) => acc + v, 0) || 1;
+					const totalDur = endMs - startMs;
+					let accW = 0;
+					let prevEnd = startMs;
+					for (let pIdx = 0; pIdx < sylParts.length; pIdx += 1) {
+						const part = sylParts[pIdx];
+						const pStart = pIdx === 0
+							? startMs
+							: Math.min(endMs - (sylParts.length - pIdx), prevEnd);
+						accW += weights[pIdx];
+						const rawEnd = pIdx === sylParts.length - 1
+							? endMs
+							: Math.round(startMs + totalDur * (accW / totalW));
+						const pEnd = Math.max(pStart + 1, Math.min(endMs - (sylParts.length - 1 - pIdx), rawEnd));
+						prevEnd = pEnd;
+						if (pIdx === 0) {
+							if (spans.length === 0) {
+								leadingPrefix += gap;
+								spans.push({ time: pStart, duration: pEnd - pStart, word: leadingPrefix + part });
+								leadingPrefix = '';
+							} else {
+								spans[spans.length - 1].word += gap;
+								spans.push({ time: pStart, duration: pEnd - pStart, word: part });
+							}
+						} else {
+							spans.push({ time: pStart, duration: pEnd - pStart, word: part });
+						}
+					}
+				} else if (spans.length === 0) {
 					leadingPrefix += gap;
 					spans.push({
 						time: startMs,
@@ -344,7 +380,7 @@
 		return '';
 	};
 
-	const PLUGIN_VERSION = '0.4.0';
+	const PLUGIN_VERSION = '0.4.1';
 	const API_VERSION = 1;
 	const MIN_SERVER_VERSION = '0.3.0';
 	const MIN_API_VERSION = 1;
@@ -476,6 +512,7 @@
 	const amllEnabled = () => readSetting('amll-enabled', 'true') !== 'false';
 	const crossPlatformEnabled = () => readSetting('cross-platform-enabled', 'true') !== 'false';
 	const autoBestLyricsEnabled = () => readSetting('auto-best-lyrics', 'true') !== 'false';
+	const enSyllablesEnabled = () => readSetting('en-syllables', 'true') !== 'false';
 	const LA_EVENTS = Object.freeze({
 		READY: 'lyricaligner:ready',
 		CONFIG_CHANGED: 'lyricaligner:config-changed',
@@ -486,6 +523,7 @@
 		enabled: isEnabled(),
 		interceptApi: interceptApiEnabled(),
 		autoBestLyrics: autoBestLyricsEnabled(),
+		enSyllables: enSyllablesEnabled(),
 		bestMatchPriority: getBestMatchPriority(),
 		priorityOrder: getPriorityOrder(),
 		amllEnabled: amllEnabled(),
@@ -629,6 +667,229 @@
 		const isLong = (zhLongBitmap[byteIdx] & mask) !== 0;
 		const noInit = (zhNoInitBitmap[byteIdx] & mask) !== 0;
 		return 1.0 + (noInit ? 0 : 0.08) + (isLong ? 0.18 : 0);
+	};
+	const EN_SYLLABLE_EXCEPTIONS = {
+		beautiful: ['beau', 'ti', 'ful'],
+		tomorrow: ['to', 'mor', 'row'],
+		forever: ['for', 'ev', 'er'],
+		together: ['to', 'geth', 'er'],
+		remember: ['re', 'mem', 'ber'],
+		everything: ['ev', 'ery', 'thing'],
+		everyone: ['ev', 'ery', 'one'],
+		every: ['ev', 'ery'],
+		someone: ['some', 'one'],
+		something: ['some', 'thing'],
+		nothing: ['noth', 'ing'],
+		tonight: ['to', 'night'],
+		today: ['to', 'day'],
+		yesterday: ['yes', 'ter', 'day'],
+		heaven: ['heav', 'en'],
+		heavenly: ['heav', 'en', 'ly'],
+		people: ['peo', 'ple'],
+		memory: ['mem', 'o', 'ry'],
+		memories: ['mem', 'o', 'ries'],
+		melody: ['mel', 'o', 'dy'],
+		lonely: ['lone', 'ly'],
+		only: ['on', 'ly'],
+		always: ['al', 'ways'],
+		away: ['a', 'way'],
+		again: ['a', 'gain'],
+		against: ['a', 'gainst'],
+		because: ['be', 'cause'],
+		before: ['be', 'fore'],
+		behind: ['be', 'hind'],
+		between: ['be', 'tween'],
+		beyond: ['be', 'yond'],
+		already: ['al', 'read', 'y'],
+		another: ['an', 'oth', 'er'],
+		wonderful: ['won', 'der', 'ful'],
+		emotion: ['e', 'mo', 'tion'],
+		universe: ['u', 'ni', 'verse'],
+		paradise: ['par', 'a', 'dise'],
+		disappear: ['dis', 'ap', 'pear'],
+		running: ['run', 'ning'],
+		falling: ['fall', 'ing'],
+		dreaming: ['dream', 'ing'],
+		believing: ['be', 'liev', 'ing'],
+		believe: ['be', 'lieve'],
+		feeling: ['feel', 'ing'],
+		feelings: ['feel', 'ings'],
+		holding: ['hold', 'ing'],
+		calling: ['call', 'ing'],
+		waiting: ['wait', 'ing'],
+		starlight: ['star', 'light'],
+		moonlight: ['moon', 'light'],
+		sunlight: ['sun', 'light'],
+		midnight: ['mid', 'night'],
+		daylight: ['day', 'light'],
+		heartbeat: ['heart', 'beat'],
+		goodbye: ['good', 'bye'],
+		anyway: ['an', 'y', 'way'],
+		anything: ['an', 'y', 'thing'],
+		anywhere: ['an', 'y', 'where'],
+		never: ['nev', 'er'],
+		ever: ['ev', 'er'],
+		over: ['o', 'ver'],
+		under: ['un', 'der'],
+		better: ['bet', 'ter'],
+		summer: ['sum', 'mer'],
+		winter: ['win', 'ter'],
+		river: ['riv', 'er'],
+		silver: ['sil', 'ver'],
+		shadow: ['shad', 'ow'],
+		window: ['win', 'dow'],
+		follow: ['fol', 'low'],
+		sorrow: ['sor', 'row'],
+		flower: ['flow', 'er'],
+		power: ['pow', 'er'],
+		water: ['wa', 'ter'],
+		little: ['lit', 'tle'],
+		bottle: ['bot', 'tle'],
+		battle: ['bat', 'tle'],
+		happy: ['hap', 'py'],
+		sorry: ['sor', 'ry'],
+		story: ['sto', 'ry'],
+		glory: ['glo', 'ry'],
+		baby: ['ba', 'by'],
+		maybe: ['may', 'be'],
+		music: ['mu', 'sic'],
+		magic: ['mag', 'ic'],
+		broken: ['bro', 'ken'],
+		open: ['o', 'pen'],
+		eternity: ['e', 'ter', 'ni', 'ty'],
+		infinity: ['in', 'fin', 'i', 'ty'],
+		reality: ['re', 'al', 'i', 'ty'],
+		harmony: ['har', 'mo', 'ny'],
+		symphony: ['sym', 'pho', 'ny'],
+		destiny: ['des', 'ti', 'ny'],
+		history: ['his', 'to', 'ry'],
+		mystery: ['mys', 'te', 'ry'],
+		silence: ['si', 'lence'],
+		diamond: ['di', 'a', 'mond'],
+		angel: ['an', 'gel'],
+		stranger: ['stran', 'ger'],
+		danger: ['dan', 'ger'],
+		rainbow: ['rain', 'bow'],
+		sunshine: ['sun', 'shine'],
+		morning: ['morn', 'ing'],
+		evening: ['eve', 'ning'],
+		thousand: ['thou', 'sand'],
+		million: ['mil', 'lion'],
+		second: ['sec', 'ond'],
+		minute: ['min', 'ute'],
+		moment: ['mo', 'ment'],
+		promise: ['prom', 'ise'],
+		without: ['with', 'out'],
+		within: ['with', 'in'],
+		around: ['a', 'round'],
+		along: ['a', 'long'],
+		alone: ['a', 'lone'],
+		alive: ['a', 'live'],
+		awake: ['a', 'wake'],
+		about: ['a', 'bout'],
+		above: ['a', 'bove'],
+		across: ['a', 'cross'],
+		after: ['af', 'ter'],
+		until: ['un', 'til'],
+		into: ['in', 'to'],
+		onto: ['on', 'to'],
+		upon: ['u', 'pon'],
+	};
+	const EN_ONSET_3 = new Set(['str', 'spr', 'scr', 'thr', 'shr']);
+	const EN_ONSET_2 = new Set([
+		'bl', 'br', 'ch', 'cl', 'cr', 'dr', 'fl', 'fr', 'gh', 'gl', 'gr',
+		'ph', 'pl', 'pr', 'sc', 'sh', 'sk', 'sl', 'sm', 'sn', 'sp', 'st',
+		'sw', 'th', 'tr', 'tw', 'wh', 'wr',
+	]);
+	const splitEnglishWordToSyllables = (word) => {
+		const raw = String(word ?? '');
+		if (!raw || raw.length < 4 || !/^[A-Za-z]+(?:'[A-Za-z]+)*$/.test(raw)) return [raw];
+		const lower = raw.toLowerCase();
+		if (Object.prototype.hasOwnProperty.call(EN_SYLLABLE_EXCEPTIONS, lower)) {
+			const template = EN_SYLLABLE_EXCEPTIONS[lower];
+			if (template.join('') === lower) {
+				const out = [];
+				let pos = 0;
+				for (const seg of template) {
+					out.push(raw.slice(pos, pos + seg.length));
+					pos += seg.length;
+				}
+				return out.length ? out : [raw];
+			}
+		}
+		if (lower.includes("'")) {
+			const base = lower.slice(0, lower.indexOf("'"));
+			if (base.length < 5) return [raw];
+		}
+		const core = lower.replace(/'[a-z]*$/, '');
+		const nuclei = [];
+		const vRe = /[aeiouy]+/g;
+		let vm;
+		while ((vm = vRe.exec(core)) !== null) {
+			nuclei.push([vm.index, vm.index + vm[0].length]);
+		}
+		if (nuclei.length > 1) {
+			const last = nuclei[nuclei.length - 1];
+			const endsAtCore = last[1] === core.length;
+			if (core.length > 3 && endsAtCore && core[last[0]] === 'e' && last[1] - last[0] === 1
+				&& !/(?:le|ee|oe|ye)$/.test(core)) {
+				nuclei.pop();
+			} else if (core.length > 4 && /[^td]ed$/.test(core) && last[0] === core.length - 2) {
+				nuclei.pop();
+			} else if (core.length > 4 && /[^sxzch]es$/.test(core) && last[0] === core.length - 2) {
+				nuclei.pop();
+			}
+		}
+		if (nuclei.length <= 1) return [raw];
+		const cuts = [0];
+		for (let i = 0; i < nuclei.length - 1; i += 1) {
+			const cStart = nuclei[i][1];
+			const cEnd = nuclei[i + 1][0];
+			const cLen = cEnd - cStart;
+			let cut = cStart;
+			if (cLen >= 2) {
+				const cluster = core.slice(cStart, cEnd);
+				if (cLen >= 3 && EN_ONSET_3.has(cluster.slice(-3))) {
+					cut = cEnd - 3;
+				} else if (EN_ONSET_2.has(cluster.slice(-2))) {
+					cut = cEnd - 2;
+				} else {
+					cut = cEnd - 1;
+				}
+			}
+			if (cut > cuts[cuts.length - 1] && cut < raw.length) {
+				cuts.push(cut);
+			}
+		}
+		cuts.push(raw.length);
+		const parts = [];
+		for (let i = 0; i < cuts.length - 1; i += 1) {
+			if (cuts[i + 1] > cuts[i]) parts.push(raw.slice(cuts[i], cuts[i + 1]));
+		}
+		return parts.length ? parts : [raw];
+	};
+	const ZH_LIGHT_PARTICLES = new Set(['的', '了', '着', '过', '地', '得', '呢', '吗', '吧', '嘛', '么']);
+	const EN_FUNCTION_WORDS = new Set([
+		'the', 'a', 'an', 'of', 'to', 'in', 'on', 'at', 'for', 'and', 'or', 'but', 'nor', 'so', 'as', 'by',
+		'is', 'am', 'are', 'was', 'were', 'be', 'been', 'has', 'have', 'had', 'do', 'does', 'did',
+		'it', 'its', 'my', 'your', 'his', 'her', 'our', 'their', 'this', 'that', 'with', 'from',
+	]);
+	const getEnSyllableWeight = (part, idx = 0, totalParts = 1) => {
+		const lower = String(part ?? '').toLowerCase();
+		if (!lower) return 0.45;
+		const hasDiph = /ai|ay|oi|oy|ou|ow|au|aw|ei|ey|ie|ea|ee|oo/.test(lower);
+		const consonants = (lower.match(/[bcdfghjklmnpqrstvwxz]/g) || []).length;
+		let w = Math.max(0.45, (hasDiph ? 1.25 : 1.0) + consonants * 0.25);
+		if (totalParts > 1) {
+			if (idx === 0 && /^(?:a|be|to|re|un|in|en|de|dis|for|con|com|pre|pro)$/.test(lower)) {
+				w *= 0.76;
+			} else if (idx === totalParts - 1 && /^(?:ing|ings|ed|er|es|ly|ful|less|ness|ment|tion|sion|ble|ple|tle|dle|gle|cle|ry|ty|ny|dy|zy|py|by|ow|en|on|an|al|el|il|ul)$/.test(lower)) {
+				w *= 0.80;
+			} else if (idx === 0 || (idx === 1 && totalParts >= 2)) {
+				w *= 1.22;
+			}
+		}
+		return w;
 	};
 	const getEnWordWeight = (text) => {
 		const fullLower = text.toLowerCase();
@@ -866,10 +1127,36 @@
 			const start_char = m.index;
 			const end_char = start_char + text.length;
 			if (/^[A-Za-z\u00C0-\u024F]/.test(text)) {
-				const w = isFrLine ? getFrWordWeight(text) : getEnWordWeight(text);
-				tokens.push({ kind: isFrLine ? 'fr' : 'en', text, start_char, end_char, weight: w });
+				const isFrWord = lang === 'fr' || FR_DIACRITIC_RE.test(text);
+				if (!isFrWord) {
+					const useEnSyllables = opts?.enSyllables !== undefined ? Boolean(opts.enSyllables) : enSyllablesEnabled();
+					if (useEnSyllables) {
+						const parts = splitEnglishWordToSyllables(text);
+						if (parts.length > 1) {
+							const wordWeight = getEnWordWeight(text);
+							const rawWeights = parts.map((p, pIdx) => getEnSyllableWeight(p, pIdx, parts.length));
+							const rawSum = rawWeights.reduce((acc, v) => acc + v, 0) || 1;
+							let pos = start_char;
+							for (let pIdx = 0; pIdx < parts.length; pIdx += 1) {
+								const part = parts[pIdx];
+								tokens.push({
+									kind: 'en',
+									text: part,
+									start_char: pos,
+									end_char: pos + part.length,
+									weight: wordWeight * (rawWeights[pIdx] / rawSum),
+									pause: 0,
+								});
+								pos += part.length;
+							}
+							continue;
+						}
+					}
+				}
+				const w = isFrWord ? getFrWordWeight(text) : getEnWordWeight(text);
+				tokens.push({ kind: isFrWord ? 'fr' : 'en', text, start_char, end_char, weight: w, pause: 0 });
 			} else if (/^[\uac00-\ud7af]/.test(text)) {
-				tokens.push({ kind: 'ko', text, start_char, end_char, weight: getKoCharWeight(text) });
+				tokens.push({ kind: 'ko', text, start_char, end_char, weight: getKoCharWeight(text), pause: 0 });
 			} else if (/^[\u3040-\u30ff]/.test(text)) {
 				const longCount = (text.match(/ー/g) || []).length;
 				const sokuonCount = (text.match(/[っッ]/g) || []).length;
@@ -877,11 +1164,13 @@
 				tokens.push({
 					kind: 'kana', text, start_char, end_char, longCount, sokuonCount, cands,
 					weight: (1.0 + longCount * 0.55 + sokuonCount * 0.45) * 1.15,
+					pause: 0,
 				});
 			} else {
 				tokens.push({
 					kind: isJaLine ? 'kanji' : 'zh', text, start_char, end_char,
 					weight: isJaLine ? 2.0 * 1.15 : getZhCharWeight(text),
+					pause: 0,
 				});
 			}
 		}
@@ -890,15 +1179,30 @@
 		}
 		if (!tokens.length) return { tokens: [], totalWeight: 0 };
 		for (let i = 0; i < tokens.length; i++) {
+			const t = tokens[i];
 			const gapEnd = i + 1 < tokens.length ? tokens[i + 1].start_char : raw.length;
-			const gap = raw.slice(tokens[i].end_char, gapEnd);
-			if (/[,，、;；]/.test(gap)) tokens[i].weight += 0.45;
-			else if (/[.。!！?？…~～]/.test(gap)) tokens[i].weight += 0.65;
-			else if (/\s/.test(gap)) tokens[i].weight += 0.12;
+			const gap = raw.slice(t.end_char, gapEnd);
+			if (i < tokens.length - 1) {
+				if (t.kind === 'en' && EN_FUNCTION_WORDS.has(t.text.toLowerCase())) {
+					t.weight *= 0.74;
+				} else if (t.kind === 'zh' && ZH_LIGHT_PARTICLES.has(t.text) && !/[…~～!！?？]/.test(gap)) {
+					t.weight *= 0.78;
+				}
+				if (/[,，、;；]/.test(gap)) {
+					t.weight += 0.16;
+					t.pause += 0.36;
+				} else if (/[.。!！?？…~～]/.test(gap)) {
+					t.weight += 0.22;
+					t.pause += 0.50;
+				} else if (/\s/.test(gap)) {
+					t.weight += 0.04;
+					t.pause += 0.10;
+				}
+			}
 		}
 		// Phrase-final lengthening on the last token.
-		tokens[tokens.length - 1].weight *= 1.35;
-		const totalWeight = tokens.reduce((sum, t) => sum + t.weight, 0) || 1;
+		tokens[tokens.length - 1].weight *= 1.25;
+		const totalWeight = tokens.reduce((sum, t) => sum + t.weight + (t.pause || 0), 0) || 1;
 		return { tokens, totalWeight };
 	};
 
@@ -918,6 +1222,35 @@
 		return Math.max(180, Math.min(620, median));
 	};
 
+	const estimateLocalTempos = (jobs, songLang) => {
+		const map = new Map();
+		if (!Array.isArray(jobs) || !jobs.length) return map;
+		const globalRate = estimateSongTempo(jobs, songLang);
+		const ordered = jobs.slice().sort((a, b) => (a.start - b.start) || (a.idx - b.idx));
+		const rates = ordered.map((job) => {
+			if (job.isLastLine || !(job.length >= 800) || !(job.length <= 10000)) return null;
+			const { totalWeight } = tokenizeLineForPrediction(job.text, { lang: songLang, romanLyric: job.romanLyric });
+			if (!(totalWeight > 0)) return null;
+			const rate = job.length / totalWeight;
+			return (rate >= 120 && rate <= 750) ? rate : null;
+		});
+		for (let i = 0; i < ordered.length; i += 1) {
+			const win = [];
+			for (let j = Math.max(0, i - 3); j <= Math.min(ordered.length - 1, i + 3); j += 1) {
+				if (rates[j] !== null) win.push(rates[j]);
+			}
+			if (win.length >= 2) {
+				win.sort((a, b) => a - b);
+				const mid = Math.floor(win.length / 2);
+				const localMed = win.length % 2 ? win[mid] : (win[mid - 1] + win[mid]) / 2;
+				map.set(ordered[i].idx, Math.max(170, Math.min(620, Math.round(0.6 * localMed + 0.4 * globalRate))));
+			} else {
+				map.set(ordered[i].idx, globalRate);
+			}
+		}
+		return map;
+	};
+
 	const capPredictedLineLength = (lineLength, totalWeight, msPerWeight = 380) => {
 		if (!(lineLength > 0)) return 0;
 		const rate = Number(msPerWeight) > 0 ? Math.max(150, Math.min(700, Number(msPerWeight))) : 380;
@@ -930,24 +1263,149 @@
 		if (!raw || !(lineLength > 0)) return [];
 		const { tokens, totalWeight } = tokenizeLineForPrediction(raw, opts);
 		if (!tokens.length) return [];
-		const cappedLen = capPredictedLineLength(lineLength, totalWeight, opts?.msPerWeight);
-		const onset = Math.min(80, Math.round(cappedLen * 0.04));
+		const msPerWeight = Number(opts?.msPerWeight) > 0 ? Math.max(150, Math.min(700, Number(opts.msPerWeight))) : 380;
+		const cappedLen = capPredictedLineLength(lineLength, totalWeight, msPerWeight);
+		const rawDensity = lineLength / totalWeight;
+		const isFastLine = rawDensity < msPerWeight * 0.88 || isRapLine(raw, lineLength);
+		const onset = isFastLine ? Math.min(30, Math.round(cappedLen * 0.02)) : Math.min(80, Math.round(cappedLen * 0.04));
 		const effectiveLen = Math.max(Math.min(cappedLen, 200), Math.min(cappedLen, Math.round(cappedLen * 0.94)));
-		const spanEndLimit = lineStart + effectiveLen;
+		const availMs = Math.max(tokens.length, effectiveLen - onset);
 		const out = [];
+
+		if (tokens.length >= 2) {
+			const lastTok = tokens[tokens.length - 1];
+			const bodyTokens = tokens.slice(0, -1);
+			const bodyWeight = bodyTokens.reduce((sum, t) => sum + t.weight + (t.pause || 0), 0) || 1;
+			const naturalBodyMs = Math.round(bodyWeight * msPerWeight * 1.12);
+			const naturalTailMs = Math.round(lastTok.weight * msPerWeight * 1.15);
+			const useTailConcentration = availMs > naturalBodyMs + naturalTailMs * 1.25;
+			if (useTailConcentration) {
+				const bodyMs = Math.min(availMs - Math.max(120, Math.round(naturalTailMs * 0.6)), naturalBodyMs);
+				const tailMs = Math.min(availMs - bodyMs, Math.min(2400, Math.max(Math.round(naturalTailMs * 1.8), 600)));
+				const bodyEndLimit = lineStart + onset + Math.max(bodyTokens.length, bodyMs);
+				const spanEndLimit = bodyEndLimit + Math.max(1, tailMs);
+				let acc = 0;
+				let prevEnd = lineStart + onset;
+				for (let i = 0; i < bodyTokens.length; i++) {
+					const t = bodyTokens[i];
+					const pause = t.pause || 0;
+					const startMs = Math.max(prevEnd, Math.round(lineStart + onset + bodyMs * (acc / bodyWeight)));
+					const endAcc = acc + t.weight;
+					const rawEnd = Math.round(lineStart + onset + bodyMs * (endAcc / bodyWeight));
+					const clampedStart = Math.min(Math.max(lineStart, bodyEndLimit - (bodyTokens.length - i)), startMs);
+					const clampedEnd = Math.max(clampedStart + 1, Math.min(bodyEndLimit, rawEnd));
+					prevEnd = clampedEnd;
+					acc = endAcc + pause;
+					out.push({ start_char: t.start_char, end_char: t.end_char, start_ms: clampedStart, end_ms: clampedEnd });
+				}
+				const lastStart = Math.max(prevEnd, bodyEndLimit);
+				const lastEnd = Math.max(lastStart + 1, spanEndLimit);
+				out.push({ start_char: lastTok.start_char, end_char: lastTok.end_char, start_ms: lastStart, end_ms: lastEnd });
+				return out;
+			}
+		}
+
+		// Adaptive final-token weight for normal vs fast lines.
+		const effWeights = tokens.map((t, i) => (
+			i === tokens.length - 1 ? t.weight * (isFastLine ? 0.90 : 1.06) : t.weight
+		));
+		const effTotal = tokens.reduce((sum, t, i) => sum + effWeights[i] + (t.pause || 0), 0) || 1;
+		const spanEndLimit = lineStart + effectiveLen;
 		let acc = 0;
 		let prevEnd = lineStart + onset;
 		for (let i = 0; i < tokens.length; i++) {
 			const t = tokens[i];
-			const startMs = Math.max(prevEnd, Math.round(lineStart + onset + (effectiveLen - onset) * (acc / totalWeight)));
-			acc += t.weight;
+			const w = effWeights[i];
+			const pause = t.pause || 0;
+			const startMs = Math.max(prevEnd, Math.round(lineStart + onset + availMs * (acc / effTotal)));
+			const endAcc = acc + w;
 			const rawEnd = i === tokens.length - 1
 				? spanEndLimit
-				: Math.round(lineStart + onset + (effectiveLen - onset) * (acc / totalWeight));
+				: Math.round(lineStart + onset + availMs * (endAcc / effTotal));
 			const clampedStart = Math.min(Math.max(lineStart, spanEndLimit - (tokens.length - i)), startMs);
 			const clampedEnd = Math.max(clampedStart + 1, Math.min(spanEndLimit, rawEnd));
 			prevEnd = clampedEnd;
+			acc = endAcc + pause;
 			out.push({ start_char: t.start_char, end_char: t.end_char, start_ms: clampedStart, end_ms: clampedEnd });
+		}
+		return out;
+	};
+
+	const calibrateLineWithAudioEnvelope = (samples, lineStart, lineLength, spans, sampleRate = 48000) => {
+		if (!samples || !samples.length || samples.length < 4800 || !(lineLength >= 300) || !Array.isArray(spans) || !spans.length) {
+			return null;
+		}
+		const step = Math.max(1, Math.round(sampleRate / 16000));
+		const effSr = sampleRate / step;
+		const frameLen = Math.max(1, Math.round(effSr * 0.02)); // 20ms frames
+		const isInt16 = samples instanceof Int16Array;
+		const scale = isInt16 ? 1 / 32768 : 1;
+		// 1-pole vocal band-pass (~300Hz HPF + ~3400Hz LPF at 16kHz)
+		const alphaHP = 0.89;
+		const alphaLP = 0.57;
+		let prevX = 0;
+		let prevHP = 0;
+		let prevLP = 0;
+		const energies = [];
+		let sumSq = 0;
+		let count = 0;
+		for (let i = 0; i < samples.length; i += step) {
+			const x = samples[i] * scale;
+			const hp = alphaHP * (prevHP + x - prevX);
+			prevX = x;
+			prevHP = hp;
+			const lp = prevLP + alphaLP * (hp - prevLP);
+			prevLP = lp;
+			sumSq += lp * lp;
+			count += 1;
+			if (count === frameLen) {
+				energies.push(Math.sqrt(sumSq / count));
+				sumSq = 0;
+				count = 0;
+			}
+		}
+		if (energies.length < 6) return null;
+		const sorted = energies.slice().sort((a, b) => a - b);
+		const p15 = sorted[Math.floor((sorted.length - 1) * 0.15)];
+		const p90 = sorted[Math.floor((sorted.length - 1) * 0.90)];
+		if (p90 < 0.008 || (p90 / Math.max(p15, 1e-6)) < 1.65) return null;
+		const thr = p15 + (p90 - p15) * 0.22;
+		let onIdx = -1;
+		let offIdx = -1;
+		for (let i = 0; i < energies.length - 1; i += 1) {
+			if (energies[i] >= thr && energies[i + 1] >= thr) {
+				if (onIdx === -1) onIdx = i;
+				offIdx = i + 1;
+			}
+		}
+		if (onIdx < 0 || offIdx <= onIdx) return null;
+		const detectedOnsetMs = Math.max(0, Math.min(1200, Math.round(lineLength * 0.35), onIdx * 20));
+		const detectedOffsetMs = Math.min(lineLength, Math.max(detectedOnsetMs + 300, (offIdx + 1) * 20));
+		const newSpan = detectedOffsetMs - detectedOnsetMs;
+		if (newSpan < Math.max(300, spans.length * 40)) return null;
+
+		const oldStart = Number(spans[0].start_ms);
+		const oldEnd = Number(spans[spans.length - 1].end_ms);
+		const oldSpan = Math.max(1, oldEnd - oldStart);
+		const targetStart = lineStart + detectedOnsetMs;
+		const targetEnd = lineStart + detectedOffsetMs;
+		const out = [];
+		let prevEnd = targetStart;
+		for (let i = 0; i < spans.length; i += 1) {
+			const s = spans[i];
+			const rStart = Math.max(0, Math.min(1, (Number(s.start_ms) - oldStart) / oldSpan));
+			const rEnd = Math.max(rStart, Math.min(1, (Number(s.end_ms) - oldStart) / oldSpan));
+			const rawStart = Math.round(targetStart + newSpan * rStart);
+			const rawEnd = i === spans.length - 1 ? targetEnd : Math.round(targetStart + newSpan * rEnd);
+			const clampedStart = Math.min(Math.max(prevEnd, rawStart), targetEnd - (spans.length - i));
+			const clampedEnd = Math.max(clampedStart + 1, Math.min(targetEnd - (spans.length - 1 - i), rawEnd));
+			prevEnd = clampedEnd;
+			out.push({
+				start_char: s.start_char,
+				end_char: s.end_char,
+				start_ms: clampedStart,
+				end_ms: clampedEnd,
+			});
 		}
 		return out;
 	};
@@ -1110,7 +1568,8 @@
 				const nextLines = parseSimpleLrc(rawLrc);
 				if (!nextLines.length) return;
 				const fp = nextLines.map((l) => `${l.time}:${l.originalLyric}`).join('|');
-				const nextCacheKey = `${next.path}::${fp}`;
+				const enSylTag = enSyllablesEnabled() ? ':ensyl' : ':enword';
+				const nextCacheKey = `${next.path}::${fp}${enSylTag}`;
 				if (songYrcCache.has(nextCacheKey)) return;
 				let token = (cachedTokenPath === keyPath && cachedToken) ? cachedToken : await readKey(keyPath);
 				if (controller.signal.aborted) return;
@@ -1132,7 +1591,7 @@
 						redirect: 'error',
 						method: 'POST',
 						headers,
-						body: JSON.stringify({ path: next.path, start: line.time, length: len, text, lang }),
+						body: JSON.stringify({ path: next.path, start: line.time, length: len, text, lang, enSyllables: enSyllablesEnabled() }),
 						signal: controller.signal,
 					});
 					if (!resp?.ok) {
@@ -1786,7 +2245,8 @@
 		if (!Array.isArray(lines) || lines.length === 0) return null;
 
 		const fingerprint = lines.map((l) => `${l?.time ?? 0}:${l?.originalLyric ?? ''}`).join('|');
-		const cacheKey = `${audioPath}::${fingerprint}`;
+		const enSylTag = enSyllablesEnabled() ? ':ensyl' : ':enword';
+		const cacheKey = `${audioPath}::${fingerprint}${enSylTag}`;
 		if (!online && songYrcCache.has(cacheKey)) {
 			const cachedYrc = songYrcCache.get(cacheKey);
 			songYrcCache.delete(cacheKey);
@@ -1845,6 +2305,7 @@
 		}
 		const jobsByIndex = new Map(jobs.map((j) => [j.idx, j]));
 		const songMsPerWeight = estimateSongTempo(jobs, songLang);
+		const localTempos = estimateLocalTempos(jobs, songLang);
 
 		const applyChorusTemplate = (srcJob, srcAligned) => {
 			const normKey = normalizeLyricKey(srcJob.text);
@@ -1927,7 +2388,7 @@
 			if (ready) emitProgress(true);
 		};
 		if (!jobs.length) return null;
-		const key = timingKey(songId, fingerprint + JSON.stringify(jobs.map(j => j.length)));
+		const key = timingKey(songId, fingerprint + JSON.stringify(jobs.map(j => j.length)) + enSylTag);
 		if (online) {
 			const cache = loadTimings(key);
 			for (const job of jobs) {
@@ -1953,7 +2414,7 @@
 						const predicted = predictLineAlignment(job.text, job.start, predictLen, {
 							lang: songLang,
 							romanLyric: job.romanLyric,
-							msPerWeight: songMsPerWeight,
+							msPerWeight: localTempos.get(job.idx) ?? songMsPerWeight,
 						});
 						if (predicted.length) predictedByIndex.set(job.idx, predicted);
 					}
@@ -2031,7 +2492,7 @@
 						redirect: 'error',
 						method: 'POST',
 						headers: predictHeaders,
-						body: JSON.stringify({ lang: 'ja', lines: jaNoRomaLines }),
+						body: JSON.stringify({ lang: 'ja', lines: jaNoRomaLines, enSyllables: enSyllablesEnabled() }),
 						...(signal ? { signal } : {}),
 					}).then(async (resp) => {
 						if (!resp?.ok || signal?.aborted) return;
@@ -2060,17 +2521,52 @@
 				aligned: alignedByIndex,
 				onAdvance: flushDeferred,
 				submit: async ({ idx, isLastLine: _isLastLine, romanLyric: _romanLyric, ...body }, samples, current) => {
-					const response = await requestLine({
-						...body,
-						isRap: isRapLine(body.text, body.length),
-						songId: String(songId || ''),
-						songName,
-						artist,
-						totalLines: jobs.length,
-						lineIdx: idx,
-					}, samples);
+					const tryEnvelopeCalibrate = () => {
+						if (!current() || signal?.aborted) return;
+						if (alignedByIndex.has(idx) || reusedByIndex.has(idx) || legacyByIndex.has(idx)) return;
+						const baseSpans = predictedByIndex.get(idx);
+						if (!baseSpans || !samples) return;
+						const calibrated = calibrateLineWithAudioEnvelope(samples, body.start, body.length, baseSpans);
+						if (calibrated && calibrated.length) {
+							predictedByIndex.set(idx, calibrated);
+							const srcJob = jobsByIndex.get(idx);
+							if (srcJob && normalizeLyricKey(srcJob.text).length >= 2) {
+								for (const other of jobs) {
+									if (other.idx === idx || alignedByIndex.has(other.idx) || reusedByIndex.has(other.idx) || legacyByIndex.has(other.idx)) continue;
+									if (other.text !== srcJob.text) continue;
+									const projected = projectChorusTemplate(srcJob, calibrated, other);
+									if (projected && projected.length) predictedByIndex.set(other.idx, projected);
+								}
+							}
+							emitProgress(false);
+						}
+					};
+					if (Date.now() < serverUnavailableUntil) {
+						tryEnvelopeCalibrate();
+						return;
+					}
+					let response;
+					try {
+						response = await requestLine({
+							...body,
+							enSyllables: enSyllablesEnabled(),
+							isRap: isRapLine(body.text, body.length),
+							songId: String(songId || ''),
+							songName,
+							artist,
+							totalLines: jobs.length,
+							lineIdx: idx,
+						}, samples);
+					} catch (_) {
+						if (!signal?.aborted) serverUnavailableUntil = Date.now() + SERVER_COOLDOWN_MS;
+						tryEnvelopeCalibrate();
+						return;
+					}
 					if (!current()) return;
-					if (!response.ok) return showStatus('本机对齐服务返回 HTTP ' + response.status);
+					if (!response.ok) {
+						tryEnvelopeCalibrate();
+						return showStatus('本机对齐服务返回 HTTP ' + response.status);
+					}
 					const result = await response.json();
 					if (!current() || signal?.aborted || !Array.isArray(result) || !result.length) return;
 					const compact = result.map(({ start_char, end_char, start_ms, end_ms }) =>
@@ -2110,6 +2606,7 @@
 				response = await requestLine({
 					path: audioPath,
 					...body,
+					enSyllables: enSyllablesEnabled(),
 					isRap: isRapLine(body.text, body.length),
 					songId: String(songId || ''),
 					songName,
@@ -2291,7 +2788,8 @@
 			let currentHits = 0;
 			let legacyHits = 0;
 			if (songId) {
-				const key = timingKey(songId, fingerprint + JSON.stringify(jobs.map((j) => j.length)));
+				const enSylTag = enSyllablesEnabled() ? ':ensyl' : ':enword';
+				const key = timingKey(songId, fingerprint + JSON.stringify(jobs.map((j) => j.length)) + enSylTag);
 				const cache = loadTimings(key);
 				for (const job of jobs) {
 					const row = cache.get(job.idx);
@@ -2339,13 +2837,14 @@
 				}
 			}
 			const songMsPerWeight = estimateSongTempo(jobs, songLang);
+			const localTempos = estimateLocalTempos(jobs, songLang);
 			let predictedHits = 0;
 			for (const job of jobs) {
 				if (bestMap.has(job.idx)) continue;
 				const predicted = predictLineAlignment(job.text, job.start, job.length, {
 					lang: songLang,
 					romanLyric: job.romanLyric,
-					msPerWeight: songMsPerWeight,
+					msPerWeight: localTempos.get(job.idx) ?? songMsPerWeight,
 				});
 				if (predicted.length) {
 					bestMap.set(job.idx, predicted);
@@ -4631,6 +5130,9 @@
 		resolveBestWordLyric,
 		showWelcomeModal,
 		predictLineAlignment,
+		estimateLocalTempos,
+		calibrateLineWithAudioEnvelope,
+		splitEnglishWordToSyllables,
 		isMetadataLyricLine,
 		isRapLine,
 		detectSongLanguage,
@@ -5104,6 +5606,23 @@
 			});
 			bestMatchCard.append(bestMatchBody, bestMatchSelect);
 			pluginGroup.appendChild(bestMatchCard);
+
+			pluginGroup.appendChild(makeToggleCard(
+				'英文按音节对齐',
+				'将多音节英文单词拆分为音节逐段高亮（同时作用于音素预测与本地模型对齐）。',
+				enSyllablesEnabled(),
+				(checked) => {
+					writeSetting('en-syllables', checked);
+					songYrcCache.clear();
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'enSyllables',
+						value: Boolean(checked),
+						shouldReloadLyrics: true,
+						config: getPublicConfig(),
+					});
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+				}
+			));
 
 			// Lyric source availability card (replaces legacy manual priority list)
 			const prioCard = document.createElement('div');

@@ -349,7 +349,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(v4Keys.length, 1);
 	const envelope = JSON.parse(storage[v4Keys[0]]);
 	assert.equal(envelope.version, 'v4');
-	assert.equal(envelope.pluginVersion, '0.4.0');
+	assert.equal(envelope.pluginVersion, '0.4.1');
 	assert.equal(envelope.alignVersion, '2');
 	assert.equal(typeof envelope.updatedAt, 'number');
 	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v4 save');
@@ -461,9 +461,9 @@ test('pure-frontend prediction uses Chinese bitmaps, English weights, and Japane
 	assert.ok(zhDur(0) > zhDur(1), `expected 光 (${zhDur(0)}) > 啊 (${zhDur(1)})`);
 	assert.ok(zhDur(2) > zhDur(3), `expected 想 (${zhDur(2)}) > 你 (${zhDur(3)})`);
 
-	// English irregular word weighting (avoid phrase-final lengthening with trailing filler)
+	// English irregular word weighting (whole-word mode; avoid phrase-final lengthening with trailing filler)
 	const enLine = 'beautiful through end';
-	const enSpans = h.api.predictLineAlignment(enLine, 0, 5000, { lang: 'en' });
+	const enSpans = h.api.predictLineAlignment(enLine, 0, 5000, { lang: 'en', enSyllables: false });
 	assert.ok(
 		(enSpans[0].end_ms - enSpans[0].start_ms) > (enSpans[1].end_ms - enSpans[1].start_ms),
 		'expected beautiful > through',
@@ -796,7 +796,7 @@ test('API interception injects YRC on fetch when enabled and passes through when
 
 test('version compatibility checks handle semver, API range, and legacy server', () => {
 	const { api } = createHarness();
-	assert.equal(api.version, '0.4.0');
+	assert.equal(api.version, '0.4.1');
 	assert.equal(api.apiVersion, 1);
 	assert.equal(api.minServerVersion, '0.3.0');
 	assert.equal(api.compareSemver('0.3.0', '0.3.0'), 0);
@@ -2566,4 +2566,190 @@ test('AMLL mirror preference, miss-cache TTL, resolve timeout cap, and fetch sig
 	const fetchRes = await fetchPromise;
 	assert.equal(fetchRes.status, 200);
 	assert.equal(reqSignalAborted, true, 'aborting caller fetch signal must abort in-flight AMLL fetch');
+});
+
+test('English syllable-level prediction splits multi-syllable words and preserves spaces in YRC', () => {
+	const h = createHarness();
+	const cases = [
+		['beautiful', ['beau', 'ti', 'ful']],
+		['Beautiful', ['Beau', 'ti', 'ful']],
+		['tomorrow', ['to', 'mor', 'row']],
+		['forever', ['for', 'ev', 'er']],
+		['remember', ['re', 'mem', 'ber']],
+		['melody', ['mel', 'o', 'dy']],
+		['wonderful', ['won', 'der', 'ful']],
+		['running', ['run', 'ning']],
+		['the', ['the']],
+		['you', ['you']],
+		['night', ['night']],
+		['through', ['through']],
+		["don't", ["don't"]],
+	];
+	for (const [word, expected] of cases) {
+		const got = Array.from(h.api.splitEnglishWordToSyllables(word));
+		assert.deepEqual(got, expected, `unexpected split for ${word}`);
+		assert.equal(got.join(''), word);
+	}
+
+	const sylSpans = h.api.predictLineAlignment('beautiful tomorrow', 1000, 3000, { lang: 'en', enSyllables: true });
+	assert.deepEqual(
+		Array.from(sylSpans, (s) => 'beautiful tomorrow'.slice(s.start_char, s.end_char)),
+		['beau', 'ti', 'ful', 'to', 'mor', 'row'],
+	);
+	for (let i = 1; i < sylSpans.length; i += 1) {
+		assert.ok(sylSpans[i].start_ms >= sylSpans[i - 1].end_ms);
+	}
+	const injected = h.api.injectYrcIntoApiResponse(
+		'https://music.163.com/api/song/lyric/v1?id=12345',
+		{ lrc: { lyric: '[00:01.000]beautiful tomorrow\n[00:04.000]end' } },
+	);
+	assert.equal(injected.modified, true);
+	const firstYrcLine = injected.data.yrc.lyric.split('\n')[0];
+	const words = parseYrcWords(firstYrcLine);
+	assert.deepEqual(words.map((w) => w.text), ['beau', 'ti', 'ful ', 'to', 'mor', 'row']);
+
+	const wordSpans = h.api.predictLineAlignment('beautiful tomorrow', 1000, 3000, { lang: 'en', enSyllables: false });
+	assert.deepEqual(
+		Array.from(wordSpans, (s) => 'beautiful tomorrow'.slice(s.start_char, s.end_char)),
+		['beautiful', 'tomorrow'],
+	);
+	assert.equal(h.api.getConfig().enSyllables, true);
+
+	// Accented loanword on the same line must not disable English syllable splitting
+	const mixedSpans = h.api.predictLineAlignment('café beautiful', 1000, 3000, { lang: 'en', enSyllables: true });
+	assert.deepEqual(
+		Array.from(mixedSpans, (s) => 'café beautiful'.slice(s.start_char, s.end_char)),
+		['café', 'beau', 'ti', 'ful'],
+	);
+});
+
+test('whole-word English model cache expands consistently into syllables while preserving pre-split syllables', async () => {
+	const songId = '555123';
+	const lineText = 'beautiful tomorrow';
+	const key = `hubertfa-lyrics-timing-v4-${songId}-legacyword`;
+	const h = createHarness({
+		initialStorage: {
+			'hubertfa-lyrics-align-version': '3',
+			[key]: JSON.stringify({
+				version: 'v4',
+				alignVersion: '3',
+				updatedAt: Date.now(),
+				songId,
+				lineTexts: { 0: lineText },
+				lineStarts: { 0: 1000 },
+				entries: [[0, [
+					{ start_char: 0, end_char: 9, start_ms: 1000, end_ms: 2200 },
+					{ start_char: 10, end_char: 18, start_ms: 2200, end_ms: 3400 },
+				]]],
+			}),
+		},
+	});
+	const injected = h.api.injectYrcIntoApiResponse(
+		`https://music.163.com/api/song/lyric/v1?id=${songId}`,
+		{ lrc: { lyric: `[00:01.000]${lineText}\n[00:04.000]end` } },
+	);
+	assert.equal(injected.modified, true);
+	const words = parseYrcWords(injected.data.yrc.lyric.split('\n')[0]);
+	assert.deepEqual(words.map((w) => w.text), ['beau', 'ti', 'ful ', 'to', 'mor', 'row']);
+	assert.equal(words[0].time, 1000);
+	assert.equal(words[2].time + words[2].duration, 2200);
+	assert.equal(words[3].time, 2200);
+	assert.equal(words[5].time + words[5].duration, 3400);
+
+	// Already-syllabified model spans (contiguous sub-word offsets) keep exact timestamps untouched
+	const sylKey = `hubertfa-lyrics-timing-v4-${songId}-presplit`;
+	const h2 = createHarness({
+		initialStorage: {
+			'hubertfa-lyrics-align-version': '3',
+			[sylKey]: JSON.stringify({
+				version: 'v4',
+				alignVersion: '3',
+				updatedAt: Date.now(),
+				songId,
+				lineTexts: { 0: 'beautiful' },
+				lineStarts: { 0: 1000 },
+				entries: [[0, [
+					{ start_char: 0, end_char: 4, start_ms: 1000, end_ms: 1300 },
+					{ start_char: 4, end_char: 6, start_ms: 1300, end_ms: 1500 },
+					{ start_char: 6, end_char: 9, start_ms: 1500, end_ms: 2200 },
+				]]],
+			}),
+		},
+	});
+	const injected2 = h2.api.injectYrcIntoApiResponse(
+		`https://music.163.com/api/song/lyric/v1?id=${songId}`,
+		{ lrc: { lyric: '[00:01.000]beautiful\n[00:03.000]end' } },
+	);
+	const words2 = parseYrcWords(injected2.data.yrc.lyric.split('\n')[0]);
+	assert.deepEqual(words2.map((w) => [w.text, w.time, w.duration]), [
+		['beau', 1000, 300],
+		['ti', 1300, 200],
+		['ful', 1500, 700],
+	]);
+});
+
+test('phoneme prediction upgrades: pause separation, tail concentration, stress/particles, local tempo, and audio envelope calibration', () => {
+	const h = createHarness();
+
+	// 1. Punctuation pause leaves a real silent gap between clauses
+	const pauseSpans = h.api.predictLineAlignment('你好，世界', 1000, 3000, { lang: 'zh', msPerWeight: 380 });
+	assert.equal(pauseSpans.length, 4);
+	assert.ok(pauseSpans[2].start_ms > pauseSpans[1].end_ms, `expected comma pause gap (${pauseSpans[1].end_ms} -> ${pauseSpans[2].start_ms})`);
+
+	// 2. Long sparse line concentrates excess time on the final token instead of slowing the whole line
+	const longSpans = h.api.predictLineAlignment('星光闪耀', 0, 6000, { lang: 'zh', msPerWeight: 300 });
+	const bodyAvg = (longSpans[0].end_ms - longSpans[0].start_ms + longSpans[1].end_ms - longSpans[1].start_ms + longSpans[2].end_ms - longSpans[2].start_ms) / 3;
+	const tailDur = longSpans[3].end_ms - longSpans[3].start_ms;
+	assert.ok(tailDur > bodyAvg * 1.5, `expected tail (${tailDur}ms) > body avg (${bodyAvg.toFixed(1)}ms) * 1.5`);
+
+	// 3. Chinese light particle compression & English function word / syllable stress
+	const zhLight = h.api.predictLineAlignment('光的阴影', 0, 3000, { lang: 'zh', msPerWeight: 380 });
+	assert.ok(
+		(zhLight[0].end_ms - zhLight[0].start_ms) > (zhLight[1].end_ms - zhLight[1].start_ms) * 1.15,
+		`expected 光 (${zhLight[0].end_ms - zhLight[0].start_ms}) > 的 (${zhLight[1].end_ms - zhLight[1].start_ms}) * 1.15`,
+	);
+	const enFunc = h.api.predictLineAlignment('the night sky', 0, 3000, { lang: 'en', enSyllables: false, msPerWeight: 380 });
+	assert.ok(
+		(enFunc[1].end_ms - enFunc[1].start_ms) > (enFunc[0].end_ms - enFunc[0].start_ms) * 1.4,
+		'expected night > the',
+	);
+	const tom = h.api.predictLineAlignment('tomorrow end', 0, 3000, { lang: 'en', enSyllables: true, msPerWeight: 380 });
+	assert.ok(
+		(tom[1].end_ms - tom[1].start_ms) > (tom[0].end_ms - tom[0].start_ms),
+		`expected stressed mor (${tom[1].end_ms - tom[1].start_ms}) > unstressed to (${tom[0].end_ms - tom[0].start_ms})`,
+	);
+
+	// 4. Segmented local tempo adapts faster chorus vs slower verse
+	const jobs = [
+		{ idx: 0, start: 0, length: 4500, text: '轻轻的风吹过', isLastLine: false },
+		{ idx: 1, start: 4500, length: 4500, text: '慢慢的云飘走', isLastLine: false },
+		{ idx: 2, start: 9000, length: 4500, text: '静静的夜停留', isLastLine: false },
+		{ idx: 3, start: 13500, length: 4500, text: '轻轻的梦醒来', isLastLine: false },
+		{ idx: 4, start: 18000, length: 1800, text: '我飞快地奔跑穿越人海和山河', isLastLine: false },
+		{ idx: 5, start: 19800, length: 1800, text: '我飞快地追逐阳光和那片星海', isLastLine: false },
+		{ idx: 6, start: 21600, length: 1800, text: '我飞快地歌唱所有梦想和未来', isLastLine: false },
+		{ idx: 7, start: 23400, length: 1800, text: '我飞快地拥抱自由和此刻光彩', isLastLine: false },
+	];
+	const tempos = h.api.estimateLocalTempos(jobs, 'zh');
+	assert.ok(tempos.get(0) > tempos.get(6), `expected slow verse (${tempos.get(0)}) > fast section (${tempos.get(6)})`);
+
+	// 5. Audio envelope calibration detects 500ms onset and 2000ms offset from synthetic 48kHz PCM
+	const sr = 48000;
+	const totalSamples = sr * 3;
+	const pcm = new Int16Array(totalSamples);
+	for (let i = Math.round(sr * 0.5); i < Math.round(sr * 2.0); i += 1) {
+		pcm[i] = Math.round(Math.sin((2 * Math.PI * 1000 * i) / sr) * 14000);
+	}
+	const base = h.api.predictLineAlignment('你好世界', 10000, 3000, { lang: 'zh', msPerWeight: 380 });
+	const cal = h.api.calibrateLineWithAudioEnvelope(pcm, 10000, 3000, base, sr);
+	assert.ok(cal && cal.length === 4, 'envelope calibration should return 4 remapped spans');
+	assert.ok(Math.abs(cal[0].start_ms - 10500) <= 80, `expected onset near 10500, got ${cal[0].start_ms}`);
+	assert.ok(Math.abs(cal[3].end_ms - 12000) <= 100, `expected offset near 12000, got ${cal[3].end_ms}`);
+
+	// Flat constant noise (low SNR) must safely return null
+	const flatNoise = new Int16Array(totalSamples);
+	for (let i = 0; i < totalSamples; i += 1) {
+		flatNoise[i] = Math.round(Math.sin((2 * Math.PI * 1000 * i) / sr) * 8000);
+	}
+	assert.equal(h.api.calibrateLineWithAudioEnvelope(flatNoise, 10000, 3000, base, sr), null);
 });

@@ -12,7 +12,7 @@
 
 LyricAligner 加载完成后会在全局挂载 `window.rnpLyricAlignerBridge`，并派发 `lyricaligner:ready` 事件。
 
-- `version`：插件语义版本号（当前 `0.4.0`）
+- `version`：插件语义版本号（当前 `0.4.1`）
 - `apiVersion`：协议主版本号（当前 `1`）
 - `minServerVersion`：兼容的最低本地服务端版本
 
@@ -38,7 +38,7 @@ function whenLyricAlignerReady(cb) {
 
 ```ts
 interface BaseEventDetail {
-	version: string;     // 插件版本号，如 "0.4.0"
+	version: string;     // 插件版本号，如 "0.4.1"
 	apiVersion: number;  // API 主版本，当前为 1
 	timestamp: number;   // Date.now() 毫秒时间戳
 }
@@ -66,6 +66,7 @@ interface ConfigChangedDetail extends BaseEventDetail {
 		| 'enabled'
 		| 'interceptApi'
 		| 'autoBestLyrics'
+		| 'enSyllables'
 		| 'bestMatchPriority'
 		| 'priorityOrder'
 		| 'prealignNext'
@@ -83,6 +84,7 @@ interface PublicConfig {
 	enabled: boolean;
 	interceptApi: boolean;
 	autoBestLyrics: boolean;
+	enSyllables: boolean;
 	bestMatchPriority: 'official' | 'amll' | 'qq' | 'kugou';
 	priorityOrder: string[];
 	amllEnabled: boolean;

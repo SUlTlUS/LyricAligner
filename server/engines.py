@@ -588,7 +588,7 @@ class EngineManager:
                     })
         return align_recognized_to_lyric(text, rec_tokens, int(offset_ms), dur_ms)
 
-    def align_audio(self, wave_44k_mono, text, offset_ms, length_ms, lang='zh', is_rap=False):
+    def align_audio(self, wave_44k_mono, text, offset_ms, length_ms, lang='zh', is_rap=False, en_syllables=True):
         """Optionally separate vocals, route to the selected engine, and align.
 
         Returns (tokens, used_engine, vocal_used).
@@ -602,7 +602,11 @@ class EngineManager:
         engine = self.resolve_engine(lang=lang, text=text, length_ms=length_ms, is_rap=is_rap)
         try:
             if engine == 'hubertfa':
-                tokens = self._align_mod.align(wave, text, int(offset_ms), lang=lang if lang in ('zh', 'en', 'ja') else 'zh')
+                tokens = self._align_mod.align(
+                    wave, text, int(offset_ms),
+                    lang=lang if lang in ('zh', 'en', 'ja') else 'zh',
+                    en_syllables=en_syllables,
+                )
             elif engine == 'sofa':
                 tokens = self._run_sofa(wave, text, int(offset_ms), lang)
             elif engine == 'sherpa':
@@ -611,11 +615,19 @@ class EngineManager:
                 tokens = self._run_whisperx(wave, text, int(offset_ms), lang)
             else:
                 engine = 'hubertfa'
-                tokens = self._align_mod.align(wave, text, int(offset_ms), lang=lang if lang in ('zh', 'en', 'ja') else 'zh')
+                tokens = self._align_mod.align(
+                    wave, text, int(offset_ms),
+                    lang=lang if lang in ('zh', 'en', 'ja') else 'zh',
+                    en_syllables=en_syllables,
+                )
         except Exception:
             if engine != 'hubertfa' and lang in ('zh', 'en', 'ja', 'auto'):
                 engine = 'hubertfa'
-                tokens = self._align_mod.align(wave, text, int(offset_ms), lang=lang if lang in ('zh', 'en', 'ja') else 'zh')
+                tokens = self._align_mod.align(
+                    wave, text, int(offset_ms),
+                    lang=lang if lang in ('zh', 'en', 'ja') else 'zh',
+                    en_syllables=en_syllables,
+                )
             else:
                 raise
         return tokens, engine, vocal_used

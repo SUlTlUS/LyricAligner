@@ -16,7 +16,7 @@ from pypinyin import lazy_pinyin
 from hfa_tools.decoder import AlignmentDecoder
 from hfa_tools.g2p import DictionaryG2P
 
-ALIGN_VERSION = '2'
+ALIGN_VERSION = '3'
 
 _LOCK = threading.Lock()
 _ROOT = Path(__file__).resolve().parent / 'data'
@@ -414,7 +414,236 @@ def _tokenize_ja_span(span, span_start):
     return tokens
 
 
-def tokenize_line(txt, lang_hint='zh'):
+_EN_SYLLABLE_EXCEPTIONS = {
+    'beautiful': ('beau', 'ti', 'ful'),
+    'tomorrow': ('to', 'mor', 'row'),
+    'forever': ('for', 'ev', 'er'),
+    'together': ('to', 'geth', 'er'),
+    'remember': ('re', 'mem', 'ber'),
+    'everything': ('ev', 'ery', 'thing'),
+    'everyone': ('ev', 'ery', 'one'),
+    'every': ('ev', 'ery'),
+    'someone': ('some', 'one'),
+    'something': ('some', 'thing'),
+    'nothing': ('noth', 'ing'),
+    'tonight': ('to', 'night'),
+    'today': ('to', 'day'),
+    'yesterday': ('yes', 'ter', 'day'),
+    'heaven': ('heav', 'en'),
+    'heavenly': ('heav', 'en', 'ly'),
+    'people': ('peo', 'ple'),
+    'memory': ('mem', 'o', 'ry'),
+    'memories': ('mem', 'o', 'ries'),
+    'melody': ('mel', 'o', 'dy'),
+    'lonely': ('lone', 'ly'),
+    'only': ('on', 'ly'),
+    'always': ('al', 'ways'),
+    'away': ('a', 'way'),
+    'again': ('a', 'gain'),
+    'against': ('a', 'gainst'),
+    'because': ('be', 'cause'),
+    'before': ('be', 'fore'),
+    'behind': ('be', 'hind'),
+    'between': ('be', 'tween'),
+    'beyond': ('be', 'yond'),
+    'already': ('al', 'read', 'y'),
+    'another': ('an', 'oth', 'er'),
+    'wonderful': ('won', 'der', 'ful'),
+    'emotion': ('e', 'mo', 'tion'),
+    'universe': ('u', 'ni', 'verse'),
+    'paradise': ('par', 'a', 'dise'),
+    'disappear': ('dis', 'ap', 'pear'),
+    'running': ('run', 'ning'),
+    'falling': ('fall', 'ing'),
+    'dreaming': ('dream', 'ing'),
+    'believing': ('be', 'liev', 'ing'),
+    'believe': ('be', 'lieve'),
+    'feeling': ('feel', 'ing'),
+    'feelings': ('feel', 'ings'),
+    'holding': ('hold', 'ing'),
+    'calling': ('call', 'ing'),
+    'waiting': ('wait', 'ing'),
+    'starlight': ('star', 'light'),
+    'moonlight': ('moon', 'light'),
+    'sunlight': ('sun', 'light'),
+    'midnight': ('mid', 'night'),
+    'daylight': ('day', 'light'),
+    'heartbeat': ('heart', 'beat'),
+    'goodbye': ('good', 'bye'),
+    'anyway': ('an', 'y', 'way'),
+    'anything': ('an', 'y', 'thing'),
+    'anywhere': ('an', 'y', 'where'),
+    'never': ('nev', 'er'),
+    'ever': ('ev', 'er'),
+    'over': ('o', 'ver'),
+    'under': ('un', 'der'),
+    'better': ('bet', 'ter'),
+    'summer': ('sum', 'mer'),
+    'winter': ('win', 'ter'),
+    'river': ('riv', 'er'),
+    'silver': ('sil', 'ver'),
+    'shadow': ('shad', 'ow'),
+    'window': ('win', 'dow'),
+    'follow': ('fol', 'low'),
+    'sorrow': ('sor', 'row'),
+    'flower': ('flow', 'er'),
+    'power': ('pow', 'er'),
+    'water': ('wa', 'ter'),
+    'little': ('lit', 'tle'),
+    'bottle': ('bot', 'tle'),
+    'battle': ('bat', 'tle'),
+    'happy': ('hap', 'py'),
+    'sorry': ('sor', 'ry'),
+    'story': ('sto', 'ry'),
+    'glory': ('glo', 'ry'),
+    'baby': ('ba', 'by'),
+    'maybe': ('may', 'be'),
+    'music': ('mu', 'sic'),
+    'magic': ('mag', 'ic'),
+    'broken': ('bro', 'ken'),
+    'open': ('o', 'pen'),
+    'eternity': ('e', 'ter', 'ni', 'ty'),
+    'infinity': ('in', 'fin', 'i', 'ty'),
+    'reality': ('re', 'al', 'i', 'ty'),
+    'harmony': ('har', 'mo', 'ny'),
+    'symphony': ('sym', 'pho', 'ny'),
+    'destiny': ('des', 'ti', 'ny'),
+    'history': ('his', 'to', 'ry'),
+    'mystery': ('mys', 'te', 'ry'),
+    'silence': ('si', 'lence'),
+    'diamond': ('di', 'a', 'mond'),
+    'angel': ('an', 'gel'),
+    'stranger': ('stran', 'ger'),
+    'danger': ('dan', 'ger'),
+    'rainbow': ('rain', 'bow'),
+    'sunshine': ('sun', 'shine'),
+    'morning': ('morn', 'ing'),
+    'evening': ('eve', 'ning'),
+    'thousand': ('thou', 'sand'),
+    'million': ('mil', 'lion'),
+    'second': ('sec', 'ond'),
+    'minute': ('min', 'ute'),
+    'moment': ('mo', 'ment'),
+    'promise': ('prom', 'ise'),
+    'without': ('with', 'out'),
+    'within': ('with', 'in'),
+    'around': ('a', 'round'),
+    'along': ('a', 'long'),
+    'alone': ('a', 'lone'),
+    'alive': ('a', 'live'),
+    'awake': ('a', 'wake'),
+    'about': ('a', 'bout'),
+    'above': ('a', 'bove'),
+    'across': ('a', 'cross'),
+    'after': ('af', 'ter'),
+    'until': ('un', 'til'),
+    'into': ('in', 'to'),
+    'onto': ('on', 'to'),
+    'upon': ('u', 'pon'),
+}
+_EN_ONSET_3 = {'str', 'spr', 'scr', 'thr', 'shr'}
+_EN_ONSET_2 = {
+    'bl', 'br', 'ch', 'cl', 'cr', 'dr', 'fl', 'fr', 'gh', 'gl', 'gr',
+    'ph', 'pl', 'pr', 'sc', 'sh', 'sk', 'sl', 'sm', 'sn', 'sp', 'st',
+    'sw', 'th', 'tr', 'tw', 'wh', 'wr',
+}
+
+
+def split_en_word_to_syllables(word: str):
+    if not word or len(word) < 4 or not _EN_WORD_RE.match(word):
+        return [word]
+    lower = word.lower()
+    if lower in _EN_SYLLABLE_EXCEPTIONS:
+        template = _EN_SYLLABLE_EXCEPTIONS[lower]
+        if ''.join(template) == lower:
+            out = []
+            pos = 0
+            for seg in template:
+                out.append(word[pos:pos + len(seg)])
+                pos += len(seg)
+            return out or [word]
+    if "'" in lower and lower.index("'") < 5:
+        return [word]
+    core = re.sub(r"'[a-z]*$", '', lower)
+    nuclei = [(m.start(), m.end()) for m in re.finditer(r'[aeiouy]+', core)]
+    if len(nuclei) > 1:
+        ls, le = nuclei[-1]
+        if (len(core) > 3 and le == len(core) and core[ls] == 'e' and le - ls == 1
+                and not re.search(r'(?:le|ee|oe|ye)$', core)):
+            nuclei.pop()
+        elif len(core) > 4 and re.search(r'[^td]ed$', core) and ls == len(core) - 2:
+            nuclei.pop()
+        elif len(core) > 4 and re.search(r'[^sxzch]es$', core) and ls == len(core) - 2:
+            nuclei.pop()
+    if len(nuclei) <= 1:
+        return [word]
+    cuts = [0]
+    for i in range(len(nuclei) - 1):
+        cs, ce = nuclei[i][1], nuclei[i + 1][0]
+        clen = ce - cs
+        cut = cs
+        if clen >= 2:
+            cluster = core[cs:ce]
+            if clen >= 3 and cluster[-3:] in _EN_ONSET_3:
+                cut = ce - 3
+            elif cluster[-2:] in _EN_ONSET_2:
+                cut = ce - 2
+            else:
+                cut = ce - 1
+        if cuts[-1] < cut < len(word):
+            cuts.append(cut)
+    cuts.append(len(word))
+    parts = [word[cuts[i]:cuts[i + 1]] for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+    return parts or [word]
+
+
+def _is_en_vowel_phone(ph: str) -> bool:
+    base = ph.split('/', 1)[1] if '/' in ph else ph
+    base = re.sub(r'\d+$', '', base.lower())
+    return base in _EN_VOWELS or base in _EN_DIPHTHONGS
+
+
+def _split_en_phonemes_to_syllables(phs):
+    vowels = [i for i, p in enumerate(phs) if _is_en_vowel_phone(p)]
+    if len(vowels) <= 1:
+        return [list(phs)] if phs else []
+    cuts = [0]
+    for i in range(len(vowels) - 1):
+        cs, ce = vowels[i] + 1, vowels[i + 1]
+        clen = ce - cs
+        if clen == 0:
+            cut = cs
+        elif clen == 1:
+            cut = cs
+        else:
+            cut = ce - 1
+        cuts.append(cut)
+    cuts.append(len(phs))
+    return [list(phs[cuts[i]:cuts[i + 1]]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+
+
+def _align_en_word_syllables(span: str, span_start: int, phs):
+    ortho = split_en_word_to_syllables(span)
+    if len(ortho) <= 1:
+        return [(span_start, span_start + len(span), span, phs)]
+    ph_syls = _split_en_phonemes_to_syllables(phs)
+    if len(ph_syls) <= 1:
+        return [(span_start, span_start + len(span), span, phs)]
+    while len(ortho) > len(ph_syls):
+        idx = min(range(len(ortho) - 1), key=lambda i: len(ortho[i]) + len(ortho[i + 1]))
+        ortho[idx:idx + 2] = [ortho[idx] + ortho[idx + 1]]
+    while len(ph_syls) > len(ortho):
+        idx = min(range(len(ph_syls) - 1), key=lambda i: len(ph_syls[i]) + len(ph_syls[i + 1]))
+        ph_syls[idx:idx + 2] = [ph_syls[idx] + ph_syls[idx + 1]]
+    out = []
+    pos = span_start
+    for seg, seg_phs in zip(ortho, ph_syls):
+        out.append((pos, pos + len(seg), seg, seg_phs))
+        pos += len(seg)
+    return out
+
+
+def tokenize_line(txt, lang_hint='zh', en_syllables=True):
     normalized = txt.replace('’', "'").replace('‘', "'")
     tokens = []
     for m in _TOKEN_RE.finditer(normalized):
@@ -423,7 +652,10 @@ def tokenize_line(txt, lang_hint='zh'):
         if _EN_WORD_RE.match(span):
             phs = _lookup_en_word(span)
             if phs:
-                tokens.append((span_start, m.end(), span, phs))
+                if en_syllables:
+                    tokens.extend(_align_en_word_syllables(span, span_start, phs))
+                else:
+                    tokens.append((span_start, m.end(), span, phs))
             continue
         if lang_hint == 'ja' or _HAS_KANA_RE.search(span):
             tokens.extend(_tokenize_ja_span(span, span_start))
@@ -436,19 +668,23 @@ def tokenize_line(txt, lang_hint='zh'):
     return tokens
 
 
-def align(audio, txt, offset, lang='zh'):
+def align(audio, txt, offset, lang='zh', en_syllables=True):
     if not ensure_loaded(load_session=True):
         raise RuntimeError('HubertFA model not installed')
-    tokens = tokenize_line(txt, lang_hint=lang)
+    tokens = tokenize_line(txt, lang_hint=lang, en_syllables=en_syllables)
     if not tokens:
         return []
     ph_seq = ['SP']
     ph_idx_to_word_idx = [-1]
     word_seq = []
     kept_tokens = []
+    prev_end_char = None
     for start_char, end_char, surf, phs in tokens:
         if not phs:
             continue
+        if prev_end_char is not None and start_char > prev_end_char and ph_seq[-1] != 'SP':
+            ph_seq.append('SP')
+            ph_idx_to_word_idx.append(-1)
         w_idx = len(word_seq)
         word_seq.append(surf)
         kept_tokens.append((start_char, end_char, surf))
@@ -460,9 +696,10 @@ def align(audio, txt, offset, lang='zh'):
                 continue
             ph_seq.append(ph)
             ph_idx_to_word_idx.append(w_idx)
-        if ph_seq[-1] != 'SP':
-            ph_seq.append('SP')
-            ph_idx_to_word_idx.append(-1)
+        prev_end_char = end_char
+    if ph_seq[-1] != 'SP':
+        ph_seq.append('SP')
+        ph_idx_to_word_idx.append(-1)
     if not kept_tokens:
         return []
     dur = len(audio) / 44100
@@ -543,11 +780,11 @@ def _token_phoneme_weight(phs):
     return 1.0
 
 
-def predict_line(txt, offset, length, lang='zh'):
+def predict_line(txt, offset, length, lang='zh', en_syllables=True):
     if length <= 0 or not txt:
         return []
     ensure_loaded(load_session=False)
-    tokens = tokenize_line(txt, lang_hint=lang) if DICTS else []
+    tokens = tokenize_line(txt, lang_hint=lang, en_syllables=en_syllables) if DICTS else []
     if not tokens:
         # Lightweight character fallback when dictionaries are not installed yet
         raw_tokens = [(m.start(), m.end(), m.group(0), []) for m in re.finditer(r"[A-Za-z]+(?:'[A-Za-z]+)*|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", txt)]
