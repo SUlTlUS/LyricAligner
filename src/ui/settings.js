@@ -17,6 +17,7 @@ const {
 	interceptApiEnabled,
 	autoBestLyricsEnabled,
 	localOnnxEnabled,
+	cacheAlignEnabled,
 	getOnnxModelVariant,
 	getDefaultOnnxModelUrl,
 	getOnnxPronUrl,
@@ -297,6 +298,22 @@ const registerSettingsPanel = () => {
 				}
 			));
 
+			serverGroup.appendChild(makeToggleCard(
+				'开启缓存对齐',
+				'播放歌曲时直接读取网易云预缓存音频，下载完成即一次性生成整首逐字歌词；关闭后改为边播边实时生成。',
+				cacheAlignEnabled(),
+				(checked) => {
+					writeSetting('cache-align-enabled', checked);
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'cacheAlignEnabled',
+						value: Boolean(checked),
+						shouldReloadLyrics: true,
+						config: getPublicConfig(),
+					});
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+				}
+			));
+
 			const onnxCard = document.createElement('div');
 			onnxCard.className = 'hfa-card col';
 			const onnxHead = document.createElement('div');
@@ -314,6 +331,44 @@ const registerSettingsPanel = () => {
 			const onnxStatusDesc = document.createElement('div');
 			onnxStatusDesc.className = 'hfa-card-desc';
 			onnxStatusDesc.textContent = '点击「下载 / 加载」自动获取模型与发音词典，也可手动导入本地文件。';
+
+			const runtimeDesc = document.createElement('div');
+			runtimeDesc.className = 'hfa-card-desc';
+			runtimeDesc.style.cssText = 'overflow-wrap:anywhere;user-select:text;';
+			runtimeDesc.setAttribute('role', 'status');
+
+			const analysisRow = document.createElement('div');
+			analysisRow.style.cssText = 'width:100%;min-width:0;';
+			analysisRow.hidden = true;
+			const analysisText = document.createElement('div');
+			analysisText.className = 'hfa-card-desc';
+			analysisText.style.overflowWrap = 'anywhere';
+			const analysisBar = document.createElement('progress');
+			analysisBar.setAttribute('aria-label', '整首音频分析进度');
+			analysisBar.style.cssText = 'display:block;width:100%;height:7px;margin-top:6px;accent-color:var(--hfa-accent,#3b82f6)';
+			analysisRow.append(analysisText, analysisBar);
+			const renderAnalysis = progress => {
+				analysisRow.hidden = !progress;
+				if (!progress) return;
+				const { stage, completed, total, title, elapsedMs } = progress;
+				let text;
+				analysisBar.style.display = stage === 'error' ? 'none' : 'block';
+				analysisBar.removeAttribute('value');
+				if (stage === 'inference') {
+					analysisBar.max = total;
+					analysisBar.value = completed;
+					text = `音频分析 ${Math.floor(completed * 100 / total)}% · ${completed}/${total} 段`;
+				} else if (stage === 'done') {
+					analysisBar.max = 1;
+					analysisBar.value = 1;
+					text = `分析完成 · 已对齐 ${completed}/${total} 行`;
+				} else if (stage === 'error') {
+					text = '分析失败 · ' + progress.message;
+				} else {
+					text = { decode: '正在解码音频', prepare: '正在处理声道与音量', align: '正在对齐歌词' }[stage];
+				}
+				analysisText.textContent = [title, text, (elapsedMs / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ');
+			};
 
 			const variantRow = document.createElement('div');
 			variantRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;flex-wrap:wrap;';
@@ -425,19 +480,26 @@ const registerSettingsPanel = () => {
 			);
 
 			onnxActions.append(importModelBtn, importPronBtn, initOnnxBtn, clearOnnxBtn, modelFileInput, pronFileInput);
-			onnxCard.append(onnxHead, onnxStatusDesc, variantRow, onnxActions, weightSourceRow);
+			onnxCard.append(onnxHead, onnxStatusDesc, runtimeDesc, analysisRow, variantRow, onnxActions, weightSourceRow);
 			serverGroup.appendChild(onnxCard);
 
 			subscribeLocalOnnxStatus((st) => {
+				const mode = st.backend === 'worker' ? 'Web Worker · 后台推理'
+					: st.state === 'error' ? '模型推理已停用' : st.state === 'loading' ? '正在启动' : '尚未启动';
+				const warmup = st.backend === 'worker' && Number.isFinite(st.warmupMs) ? ` · 预热完成（${st.warmupMs} ms）` : '';
+				renderAnalysis(st.analysis);
+				runtimeDesc.textContent = '运行模式：' + mode + warmup + (st.workerError ? '。Worker 异常：' + st.workerError : '');
+				initOnnxBtn.disabled = clearOnnxBtn.disabled = st.state === 'loading';
+				initOnnxBtn.textContent = st.workerError ? '重试 Worker' : '下载 / 加载';
 				if (st.state === 'ready') {
 					onnxBadge.className = 'hfa-badge ok';
-					onnxBadge.textContent = '已就绪';
+					onnxBadge.textContent = 'Worker 已就绪';
 				} else if (st.state === 'loading') {
 					onnxBadge.className = 'hfa-badge warn';
 					onnxBadge.textContent = '加载中…';
 				} else if (st.state === 'error') {
 					onnxBadge.className = 'hfa-badge off';
-					onnxBadge.textContent = '未配置';
+					onnxBadge.textContent = '启动失败';
 				} else {
 					onnxBadge.className = 'hfa-badge';
 					onnxBadge.textContent = (st.hasModel && st.hasPron) ? '已导入' : '未加载';
@@ -450,7 +512,7 @@ const registerSettingsPanel = () => {
 			const details = document.createElement('details');
 			details.className = 'hfa-details';
 			const summary = document.createElement('summary');
-			summary.textContent = '自定义下载地址（高级）';
+			summary.textContent = '高级设置（自定义下载地址与缓存目录）';
 			const advBody = document.createElement('div');
 			advBody.className = 'hfa-details-body';
 
@@ -496,7 +558,26 @@ const registerSettingsPanel = () => {
 			});
 			onnxPronUrlLabel.appendChild(onnxPronUrlInput);
 
-			advBody.append(onnxModelUrlLabel, onnxPronUrlLabel);
+			const ncmCacheDirLabel = document.createElement('label');
+			ncmCacheDirLabel.className = 'hfa-field';
+			ncmCacheDirLabel.textContent = '网易云音频缓存目录（可选，留空自动检测）';
+			const ncmCacheDirInput = document.createElement('input');
+			ncmCacheDirInput.type = 'text';
+			ncmCacheDirInput.className = 'hfa-input';
+			try {
+				ncmCacheDirInput.value = localStorage.getItem('hfa_ncm_cache_dir') || '';
+			} catch (_) {}
+			ncmCacheDirInput.placeholder = '例如 D:\\CloudMusic\\Cache\\Cache';
+			ncmCacheDirInput.addEventListener('change', () => {
+				const val = ncmCacheDirInput.value.trim();
+				try {
+					if (val) localStorage.setItem('hfa_ncm_cache_dir', val);
+					else localStorage.removeItem('hfa_ncm_cache_dir');
+				} catch (_) {}
+			});
+			ncmCacheDirLabel.appendChild(ncmCacheDirInput);
+
+			advBody.append(onnxModelUrlLabel, onnxPronUrlLabel, ncmCacheDirLabel);
 			details.append(summary, advBody);
 			serverGroup.appendChild(details);
 

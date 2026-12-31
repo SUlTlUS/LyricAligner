@@ -13,8 +13,12 @@ const {
 	getOnnxPronUrl,
 	getOrtUrl,
 } = require('../config');
-const { resampleTo16kMono } = require('./mel');
+const { audioBuffer, mixChannels } = require('./audio');
 const { defaultNeriEngine } = require('./engine');
+
+const { startWorker } = require('./worker-client');
+const ortSources = new WeakMap();
+const wasmBlobs = new WeakMap();
 
 const DB_NAME = 'lyric-aligner-onnx-cache';
 const DB_VERSION = 1;
@@ -42,7 +46,15 @@ const memCache = new Map();
 const statusListeners = new Set();
 let initPromise = null;
 let loadedVariant = '';
+let activeWorker = null;
+const resetEngine = () => {
+	activeWorker = null;
+	loadedVariant = '';
+	defaultNeriEngine.configure({ runMel: null, pronBuffer: null });
+};
 let status = {
+	backend: 'none',
+	workerError: '',
 	state: 'idle',
 	variant: getOnnxModelVariant(),
 	hasModel: false,
@@ -54,12 +66,24 @@ let status = {
 const emitStatus = (patch = {}) => {
 	status = { ...status, ...patch };
 	const snapshot = { ...status };
+	if (patch.state && typeof betterncm !== 'undefined' && betterncm?.fs?.writeFileText) {
+		try {
+			const { state, backend, variant, workerError, message } = snapshot;
+			const report = { time: new Date().toISOString(), warmupMs: snapshot.warmupMs, state, backend, variant, workerHost: snapshot.workerHost, workerError, message };
+			Promise.resolve(betterncm.fs.writeFileText('LyricAligner-status.json', JSON.stringify(report))).catch(() => {});
+		} catch (_) {}
+	}
 	for (const fn of statusListeners) {
 		try {
 			fn(snapshot);
 		} catch (_) {}
 	}
 	return snapshot;
+};
+
+// Frequent analysis updates stay in memory and never write song data to disk.
+const setAnalysisProgress = analysis => {
+	if (analysis || status.analysis) emitStatus({ analysis });
 };
 
 const getLocalOnnxStatus = () => ({ ...status });
@@ -211,6 +235,9 @@ const refreshLocalOnnxCacheStatus = async () => {
 	const ortLoaded = Boolean(typeof window !== 'undefined' && window?.ort?.InferenceSession);
 	const ready = defaultNeriEngine.isReady() && loadedVariant === variant;
 	const variantLabel = variant === 'fp32' ? '标准版' : '轻量版';
+	if (status.variant === variant && (status.state === 'loading' || status.state === 'error')) {
+		return emitStatus({ hasModel, hasPron, ortLoaded });
+	}
 	if (ready) {
 		return emitStatus({ state: 'ready', variant, hasModel, hasPron, ortLoaded, message: `${variantLabel}模型已就绪，播放时自动逐字对齐` });
 	}
@@ -278,6 +305,7 @@ const evalOrtScriptText = (code) => {
 	const fn = new Function(`${code}\n;return typeof ort !== 'undefined' ? ort : (typeof globalThis !== 'undefined' ? globalThis.ort : undefined);`);
 	const mod = fn.call(typeof window !== 'undefined' ? window : globalThis);
 	if (mod && mod.InferenceSession) {
+		ortSources.set(mod, code);
 		if (typeof window !== 'undefined') window.ort = mod;
 		return true;
 	}
@@ -302,6 +330,7 @@ const tryLoadLocalOrtWeb = async () => {
 			if (simdBytes || baseBytes) {
 				wasmMap = {};
 				if (simdBytes) {
+					wasmBlobs.set(ort, new Blob([simdBytes], { type: 'application/wasm' }));
 					wasmMap['ort-wasm-simd.wasm'] = URL.createObjectURL(new Blob([simdBytes], { type: 'application/wasm' }));
 				}
 				if (baseBytes) {
@@ -408,6 +437,7 @@ const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_P
 						await loadScriptOnce(scriptUrl);
 						if (window.ort?.InferenceSession) {
 							ort = window.ort;
+							ortSources.set(ort, { url: scriptUrl });
 							break;
 						}
 					} catch (err) {
@@ -443,7 +473,9 @@ const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_P
 				await cachePut(KEY_ORT_WASM_SIMD, wasmBytes);
 			}
 			if (wasmBytes && isValidWasmMagic(wasmBytes) && ort.env?.wasm) {
-				const blobUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
+				const blob = new Blob([wasmBytes], { type: 'application/wasm' });
+				wasmBlobs.set(ort, blob);
+				const blobUrl = URL.createObjectURL(blob);
 				ort.env.wasm.wasmPaths = {
 					'ort-wasm-simd.wasm': blobUrl,
 					'ort-wasm.wasm': blobUrl,
@@ -696,7 +728,7 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 	const variantLabel = activeVariant === 'fp32' ? '标准版模型' : '轻量版模型';
 	initPromise = (async () => {
 		try {
-			emitStatus({ state: 'loading', variant: activeVariant, message: `正在准备${variantLabel}…` });
+			emitStatus({ state: 'loading', warmupMs: null, workerError: '', variant: activeVariant, message: `正在准备${variantLabel}…` });
 			const minModelBytes = fetchImpl ? 4 : 500 * 1024;
 			let modelBytes = forceDownload ? null : await cacheGet(modelKey);
 			if (modelBytes && !isValidOnnxModelBytes(modelBytes, { minBytes: minModelBytes })) {
@@ -751,38 +783,46 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 
 			const ort = await loadOrtWeb({ ortUrl, wasmPaths, fetchImpl, forceDownload });
 			emitStatus({ variant: activeVariant, ortLoaded: true, state: 'loading', message: '正在启动对齐引擎…' });
-			let session;
-			try {
-				session = await ort.InferenceSession.create(modelBytes, {
-					executionProviders: ['wasm'],
-				});
-			} catch (err) {
-				const msg = String(err?.message || err);
-				if (!/fetching of the wasm|no available backend/i.test(msg)) {
-					await cacheDelete(modelKey);
-					emitStatus({ hasModel: false });
-					throw new Error('模型文件损坏或不完整，已自动清理缓存，请重新点击「下载 / 加载」');
+			// A pre-existing page runtime cannot be cloned into the worker.
+			const source = ortSources.get(ort) || { url: ortUrl || getOrtUrl() };
+			let worker;
+			for (let attempt = 1; attempt <= 2; attempt++) {
+				try {
+					worker = await startWorker(source, ort.env.wasm.wasmPaths, modelBytes, pronBytes, err => {
+						if (!activeWorker || activeWorker !== worker) return;
+						resetEngine();
+						emitStatus({ state: 'error', backend: 'none', workerHost: '', workerError: err.message,
+							message: 'Worker 已停止，已停用模型推理。可手动重试。' });
+					}, wasmBlobs.get(ort), () => {
+						emitStatus({ state: 'loading', message: `正在后台预热${variantLabel}…` });
+					});
+					break;
+				} catch (err) {
+					const workerError = String(err?.message || err);
+					if (attempt === 1) {
+						emitStatus({ state: 'loading', workerError, message: 'Worker 启动失败，正在重试（2/2）…' });
+						if (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 300));
+						continue;
+					}
+					resetEngine();
+					// Only explicit model parse errors justify evicting cached weights.
+					const corrupt = /protobuf parsing failed|invalid protobuf|failed to parse (?:the )?model/i.test(workerError);
+					if (corrupt) await cacheDelete(modelKey);
+					emitStatus({ state: 'error', backend: 'none', workerHost: '', workerError, hasModel: !corrupt,
+						message: corrupt ? '模型文件损坏，已自动清理缓存，请重新加载。'
+							: 'Worker 两次启动失败，已停用模型推理。仍可使用音素预测和外部歌词源。' });
+					return false;
 				}
-				throw err;
 			}
-			const inputName = session.inputNames?.[0] || 'mel';
-			const outputName = session.outputNames?.[0] || 'output';
-
-			defaultNeriEngine.configure({
-				pronBuffer: pronBytes,
-				runMel: async (mel, dims) => {
-					const tensor = new ort.Tensor('float32', mel, dims);
-					const feeds = { [inputName]: tensor };
-					const outputs = await session.run(feeds);
-					const outTensor = outputs?.[outputName];
-					if (!outTensor?.data) throw new Error('ONNX 推理未返回输出数据');
-					return outTensor.data;
-				},
-			});
-
+			defaultNeriEngine.configure({ worker, runMel: null, pronBuffer: null });
+			activeWorker = worker;
 			loadedVariant = activeVariant;
 			emitStatus({
 				state: 'ready',
+				backend: 'worker',
+				workerError: '',
+				workerHost: worker.host,
+				warmupMs: worker.warmupMs,
 				variant: activeVariant,
 				hasModel: true,
 				hasPron: true,
@@ -806,10 +846,10 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 
 const clearLocalOnnxCache = async () => {
 	await cacheClear();
-	loadedVariant = '';
-	defaultNeriEngine.configure({ runMel: null, pronBuffer: null });
+	resetEngine();
 	return emitStatus({
 		state: 'idle',
+		backend: 'none', workerHost: '', workerError: '', warmupMs: null, analysis: null,
 		variant: getOnnxModelVariant(),
 		hasModel: false,
 		hasPron: false,
@@ -817,40 +857,41 @@ const clearLocalOnnxCache = async () => {
 	});
 };
 
-const decodeAudioTo16kMono = async (arrayBuffer) => {
+const decodeAudioChannels = async (arrayBuffer, consume = false) => {
 	const Ctx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext))
 		|| (typeof AudioContext !== 'undefined' ? AudioContext : null);
-	if (!Ctx) {
-		throw new Error('当前环境不支持 AudioContext 解码');
+	// Decoding does not need an output device. Let the browser's audio
+	// decoder resample to 16 kHz without opening a playback stream.
+	const Offline = typeof window !== 'undefined' && (window.OfflineAudioContext || window.webkitOfflineAudioContext);
+	let ctx;
+	if (Offline) {
+		try { ctx = new Offline(1, 1, 16000); } catch (_) {}
 	}
-	const ctx = new Ctx();
+	if (!ctx) {
+		if (!Ctx) throw new Error('当前环境不支持 AudioContext 解码');
+		try { ctx = new Ctx({ sampleRate: 16000 }); }
+		catch (_) { ctx = new Ctx(); }
+	}
 	try {
-		const copy = (arrayBuffer?.buffer && typeof arrayBuffer.buffer.slice === 'function')
-			? arrayBuffer.buffer.slice(arrayBuffer.byteOffset || 0, (arrayBuffer.byteOffset || 0) + (arrayBuffer.byteLength || 0))
-			: arrayBuffer.slice(0);
-		const audioBuf = await ctx.decodeAudioData(copy);
-		const numCh = Math.max(1, audioBuf.numberOfChannels || 1);
-		const len = audioBuf.length || 0;
-		const mono = new Float32Array(len);
-		for (let c = 0; c < numCh; c += 1) {
-			const chData = audioBuf.getChannelData(c);
-			for (let i = 0; i < len; i += 1) {
-				mono[i] += chData[i];
-			}
-		}
-		if (numCh > 1) {
-			const inv = 1 / numCh;
-			for (let i = 0; i < len; i += 1) mono[i] *= inv;
-		}
-		return resampleTo16kMono(mono, audioBuf.sampleRate, 1);
+		const audioBuf = await ctx.decodeAudioData(audioBuffer(arrayBuffer, consume));
+		const planes = Array.from({ length: audioBuf.numberOfChannels || 1 }, (_, c) => audioBuf.getChannelData(c));
+		return { planes, sampleRate: audioBuf.sampleRate };
 	} finally {
 		try {
-			await ctx.close();
+			await ctx.close?.();
 		} catch (_) {}
 	}
 };
 
+// Keep the public, non-consuming helper compatible with existing callers.
+const decodeAudioTo16kMono = async bytes => {
+	const { planes, sampleRate } = await decodeAudioChannels(bytes);
+	return mixChannels(planes, sampleRate);
+};
+
 module.exports = {
+	setAnalysisProgress,
+	decodeAudioChannels,
 	getLocalOnnxStatus,
 	subscribeLocalOnnxStatus,
 	refreshLocalOnnxCacheStatus,

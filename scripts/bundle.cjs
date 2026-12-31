@@ -45,14 +45,17 @@ function collectModules(entryFile, srcDir) {
 	return order;
 }
 
-function bundleMain(srcDir = path.join(__dirname, '..', 'src')) {
-	const entryFile = path.join(srcDir, 'main.js');
+function bundleMain(srcDir = path.join(__dirname, '..', 'src'), entry = 'main.js') {
+	const entryFile = path.join(srcDir, entry);
 	if (!fs.existsSync(entryFile)) {
 		throw new Error(`Missing entry file: ${entryFile}`);
 	}
 
 	const modules = collectModules(entryFile, srcDir);
 	const moduleEntries = modules.map(({ id, code }) => {
+		if (id === './neri/worker-client.js') {
+			code = code.replace('/* worker bundle */ null', () => JSON.stringify(bundleMain(srcDir, 'neri/worker.js')));
+		}
 		const normalized = code.replace(/\r\n/g, '\n');
 		return `\t\t${JSON.stringify(id)}: (require, module, exports) => {\n${normalized}\n\t\t}`;
 	});
@@ -103,7 +106,7 @@ ${moduleEntries.join(',\n')}
 		return mod.exports;
 	};
 
-	__require('./main.js');
+	__require(${JSON.stringify('./' + entry)});
 })();
 `;
 }

@@ -132,6 +132,7 @@ const crossPlatformEnabled = () => readSetting('cross-platform-enabled', 'true')
 const autoBestLyricsEnabled = () => readSetting('auto-best-lyrics', 'true') !== 'false';
 const enSyllablesEnabled = () => true;
 const localOnnxEnabled = () => readSetting('local-onnx-enabled', 'true') !== 'false';
+const cacheAlignEnabled = () => readSetting('cache-align-enabled', 'true') !== 'false';
 const getOnnxModelVariant = () => (
 	String(readSetting('onnx-model-variant', 'int8') || '').trim().toLowerCase() === 'fp32' ? 'fp32' : 'int8'
 );
@@ -157,6 +158,7 @@ const getPublicConfig = () => ({
 	amllEnabled: amllEnabled(),
 	crossPlatformEnabled: crossPlatformEnabled(),
 	localOnnxEnabled: localOnnxEnabled(),
+	cacheAlignEnabled: cacheAlignEnabled(),
 	localOnnxVariant: getOnnxModelVariant(),
 });
 const emitLyricAlignerEvent = (name, detail = {}) => {
@@ -296,6 +298,7 @@ module.exports = {
 	autoBestLyricsEnabled,
 	enSyllablesEnabled,
 	localOnnxEnabled,
+	cacheAlignEnabled,
 	getOnnxModelVariant,
 	getDefaultOnnxModelUrl,
 	getOnnxModelUrl,

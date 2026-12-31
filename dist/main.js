@@ -30,6 +30,7 @@ const {
 	autoBestLyricsEnabled,
 	enSyllablesEnabled,
 	localOnnxEnabled,
+	cacheAlignEnabled,
 	getPriorityOrder,
 	emitLyricAlignerEvent,
 } = require('./config');
@@ -65,9 +66,246 @@ const { fetchQqQrcLyrics } = require('./sources/qq');
 const { resolveBestWordLyric } = require('./sources/best-match');
 const { watchPlayback } = require('./playback-watcher');
 const { defaultNeriEngine } = require('./neri/engine');
-const { decodeAudioTo16kMono } = require('./neri/browser-loader');
+const { decodeUcBuffer, audioBuffer } = require('./neri/audio');
+const { decodeAudioChannels, setAnalysisProgress } = require('./neri/browser-loader');
 
 const skippedWordLyricSongs = new Set();
+
+const readLocalBinaryFile = async (filePath, { signal, fs } = {}) => {
+	if (!filePath || signal?.aborted) return null;
+	const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+	if (fsApi && typeof fsApi.readFileBinary === 'function') {
+		try {
+			const data = await fsApi.readFileBinary(filePath);
+			if (data && !signal?.aborted) return data;
+		} catch (_) {}
+	}
+	if (fsApi && typeof fsApi.mountFile === 'function' && typeof fetch === 'function') {
+		try {
+			const url = await fsApi.mountFile(filePath);
+			if (url && !signal?.aborted) {
+				const resp = await fetch(url, signal ? { signal } : undefined);
+				if (resp?.ok) return await resp.arrayBuffer();
+			}
+		} catch (_) {}
+	}
+	if (fsApi && typeof fsApi.readFile === 'function') {
+		try {
+			const data = await fsApi.readFile(filePath);
+			if (data && !signal?.aborted) {
+				if (typeof data.arrayBuffer === 'function') return await data.arrayBuffer();
+				if (data instanceof ArrayBuffer || (typeof data.byteLength === 'number' && typeof data.slice === 'function' && !data.buffer)) {
+					return data;
+				}
+				if (data.buffer && typeof data.buffer.slice === 'function') {
+					return audioBuffer(data, true);
+				}
+			}
+		} catch (_) {}
+	}
+	if (typeof fetch === 'function' && !signal?.aborted) {
+		try {
+			const fileUrl = 'file:///' + String(filePath).replace(/\\/g, '/').replace(/^\/+/, '');
+			const resp = await fetch(fileUrl, signal ? { signal } : undefined);
+			if (resp?.ok) return await resp.arrayBuffer();
+		} catch (_) {}
+	}
+	return null;
+};
+
+let cachedUserNcmCacheDirs = null;
+const SYSTEM_USER_DIRS = new Set(['all users', 'default', 'default user', 'public', 'desktop.ini']);
+
+const getNcmCacheDirs = async ({ fs } = {}) => {
+	const dirs = [];
+	try {
+		const custom = typeof localStorage !== 'undefined' ? localStorage.getItem('hfa_ncm_cache_dir') : '';
+		if (custom && String(custom).trim()) dirs.push(String(custom).trim().replace(/[\\/]+$/, ''));
+	} catch (_) {}
+	try {
+		if (typeof betterncm !== 'undefined' && typeof betterncm?.ncm?.getCachePath === 'function') {
+			const p = String((await betterncm.ncm.getCachePath()) || '').trim().replace(/[\\/]+$/, '');
+			if (p) {
+				dirs.push(p);
+				if (!/[\\/]Cache[\\/]Cache$/i.test(p)) dirs.push(p + '\\Cache');
+			}
+		}
+	} catch (_) {}
+	try {
+		const localAppData = (typeof process !== 'undefined' && process?.env?.LOCALAPPDATA)
+			|| (typeof globalThis !== 'undefined' && globalThis?.process?.env?.LOCALAPPDATA);
+		if (localAppData) {
+			dirs.push(String(localAppData).replace(/[\\/]+$/, '') + '\\Netease\\CloudMusic\\Cache\\Cache');
+		}
+	} catch (_) {}
+	try {
+		if (typeof betterncm !== 'undefined' && typeof betterncm?.app?.getDataPath === 'function') {
+			const dataPath = String((await betterncm.app.getDataPath()) || '').trim();
+			const m = dataPath.match(/^([A-Za-z]:[\\/]Users[\\/][^\\/]+)/i);
+			if (m) {
+				dirs.push(m[1] + '\\AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache');
+			}
+		}
+	} catch (_) {}
+	if (dirs.length === 0) {
+		if (!fs && Array.isArray(cachedUserNcmCacheDirs) && cachedUserNcmCacheDirs.length > 0) {
+			dirs.push(...cachedUserNcmCacheDirs);
+		} else {
+			try {
+				const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+				if (fsApi && typeof fsApi.readDir === 'function') {
+					const userEntries = await fsApi.readDir('C:\\Users');
+					if (Array.isArray(userEntries) && userEntries.length > 0) {
+						const discovered = [];
+						for (const rawEntry of userEntries) {
+							const entry = String(rawEntry || '').trim();
+							if (!entry) continue;
+							const base = (entry.split(/[\\/]/).pop() || '').toLowerCase();
+							if (!base || SYSTEM_USER_DIRS.has(base)) continue;
+							const userDir = /[\\/]/.test(entry) ? entry.replace(/[\\/]+$/, '') : `C:\\Users\\${entry}`;
+							const candidate = `${userDir}\\AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache`;
+							if (typeof fsApi.exists === 'function') {
+								try {
+									if (await fsApi.exists(candidate)) discovered.push(candidate);
+								} catch (_) {}
+							} else {
+								discovered.push(candidate);
+							}
+						}
+						if (discovered.length > 0) {
+							if (!fs) cachedUserNcmCacheDirs = discovered;
+							dirs.push(...discovered);
+						}
+					}
+				}
+			} catch (_) {}
+		}
+	}
+	return Array.from(new Set(dirs));
+};
+
+const parseNcmIdxComplete = (text) => {
+	if (!text) return null;
+	try {
+		const parsed = JSON.parse(String(text));
+		if (!parsed || typeof parsed !== 'object') return null;
+		if (parsed.t === true) return true;
+		const size = Number(parsed.size);
+		if (size > 0 && Array.isArray(parsed.zone)) {
+			const target = `0 ${size - 1}`;
+			if (parsed.zone.some((z) => String(z ?? '').trim() === target)) return true;
+		}
+		return false;
+	} catch (_) {
+		return null;
+	}
+};
+
+// Index filenames only. Completion is volatile and must be read on each poll.
+const directoryIndexes = new WeakMap();
+const INDEX_TTL = 30000;
+const DISCOVERY_TTL = 3000;
+
+const indexCacheDirectory = async (fsApi, dir) => {
+	const entries = await fsApi.readDir(dir);
+	const songs = new Map();
+	const sidecars = new Map();
+	const root = dir.replace(/[\\/]+$/, '') + '\\';
+	if (!Array.isArray(entries)) return songs;
+	for (let i = 0; i < entries.length; i++) {
+		if (i && i % 2048 === 0 && typeof setTimeout === 'function') {
+			await new Promise(resolve => setTimeout(resolve, 0));
+		}
+		const raw = String(entries[i] || '');
+		const start = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\')) + 1;
+		const base = raw.slice(start);
+		const dash = base.indexOf('-');
+		if (dash < 1) continue;
+		const path = start ? raw : root + raw;
+		if (/\.idx$/i.test(base)) {
+			sidecars.set(base.toLowerCase(), path);
+			continue;
+		}
+		const isUc = /\.uc!?$/i.test(base);
+		if (!isUc && !AUDIO_EXT_PATTERN.test(base)) continue;
+		const id = base.slice(0, dash);
+		if (!songs.has(id)) songs.set(id, []);
+		songs.get(id).push({ path, isUc, partial: base.endsWith('!'),
+			idx: isUc ? base.replace(/\.uc!?$/i, '.idx').toLowerCase() : '' });
+	}
+	for (const candidates of songs.values()) {
+		for (const file of candidates) file.idx = sidecars.get(file.idx);
+		candidates.sort((a, b) => Number(a.partial) - Number(b.partial));
+	}
+	return songs;
+};
+
+const lookupCacheFiles = async (fsApi, dir, id) => {
+	let dirs = directoryIndexes.get(fsApi);
+	if (!dirs) directoryIndexes.set(fsApi, dirs = new Map());
+	const key = dir.toLowerCase();
+	let entry = dirs.get(key);
+	if (entry?.songs) {
+		const files = entry.songs.get(id);
+		const stable = files?.some(file => !file.partial && (!file.isUc || file.idx));
+		if (Date.now() - entry.time >= (stable ? INDEX_TTL : DISCOVERY_TTL)) entry = null;
+	}
+	if (!entry) {
+		if (dirs.size >= 8) dirs.delete(dirs.keys().next().value);
+		entry = { pending: indexCacheDirectory(fsApi, dir) };
+		dirs.set(key, entry);
+	}
+	try {
+		if (!entry.songs) {
+			entry.songs = await entry.pending;
+			entry.time = Date.now();
+		}
+		return entry.songs.get(id) || [];
+	} catch (error) {
+		if (dirs.get(key) === entry) dirs.delete(key);
+		throw error;
+	}
+};
+
+const findNcmCacheAudioFile = async (songId, { fs } = {}) => {
+	const id = String(songId ?? '').trim();
+	if (!id) return null;
+	const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+	if (!fsApi || typeof fsApi.readDir !== 'function') return null;
+	const dirs = await getNcmCacheDirs({ fs });
+	let incomplete = null;
+	for (const dir of dirs) {
+		try {
+			const files = await lookupCacheFiles(fsApi, dir, id);
+			for (const { path, isUc, partial, idx } of files) {
+				let complete = !partial;
+				if (idx && typeof fsApi.readFileText === 'function') {
+					try {
+						complete = parseNcmIdxComplete(await fsApi.readFileText(idx)) ?? complete;
+					} catch (_) {}
+				}
+				if (complete) return { path, isUc, complete };
+				if (!incomplete) incomplete = { path, isUc, complete };
+			}
+		} catch (_) {}
+	}
+	return incomplete;
+};
+
+const readOnlineCachedAudioBytes = async (songId, { signal, fs, requireComplete = false } = {}) => {
+	if (signal?.aborted) return null;
+	const found = await findNcmCacheAudioFile(songId, { fs });
+	if (!found || (requireComplete && !found.complete) || signal?.aborted) return null;
+	const rawBytes = await readLocalBinaryFile(found.path, { signal, fs });
+	if (signal?.aborted) return null;
+	if (!rawBytes?.byteLength) {
+		// A .uc! file may have been renamed or evicted since the last scan.
+		const api = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+		directoryIndexes.delete(api);
+		return null;
+	}
+	return found.isUc ? defaultNeriEngine.decodeCache(rawBytes, signal) : rawBytes;
+};
 const notifyExternalWordLyrics = (songId, _sourceName = '') => {
 	const id = String(songId ?? '').trim();
 	if (!id) return;
@@ -85,8 +323,11 @@ const notifyExternalWordLyrics = (songId, _sourceName = '') => {
 	runtimeState.stopStream();
 };
 
+let analysisSequence = 0;
 const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signal, onUpdate, _fromIntercept = false } = {}) => {
 	if (signal?.aborted) return null;
+	const sequence = ++analysisSequence;
+	setAnalysisProgress(null);
 	if (!isEnabled()) {
 		runtimeState.stopStream();
 		return null;
@@ -420,6 +661,23 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 	};
 	if (!jobs.length) return null;
 	const key = timingKey(songId, fingerprint + JSON.stringify(jobs.map(j => j.length)) + enSylTag);
+	const predictMissingLines = () => {
+		if (alignedByIndex.size < jobs.length && predictEnabled()) {
+			for (const job of jobs) {
+				if (!alignedByIndex.has(job.idx) && !reusedByIndex.has(job.idx) && !legacyByIndex.has(job.idx)) {
+					const predictLen = job.isLastLine
+						? Math.min(job.length, Math.max(4000, Math.round(job.text.length * 450)))
+						: job.length;
+					const predicted = predictLineAlignment(job.text, job.start, predictLen, {
+						lang: songLang,
+						romanLyric: job.romanLyric,
+						msPerWeight: localTempos.get(job.idx) ?? songMsPerWeight,
+					});
+					if (predicted.length) predictedByIndex.set(job.idx, predicted);
+				}
+			}
+		}
+	};
 	if (online) {
 		const cache = loadTimings(key);
 		for (const job of jobs) {
@@ -436,21 +694,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 			}
 			legacyKeys.push(...legacy.keys);
 		}
-		if (alignedByIndex.size < jobs.length && predictEnabled()) {
-			for (const job of jobs) {
-				if (!alignedByIndex.has(job.idx) && !reusedByIndex.has(job.idx) && !legacyByIndex.has(job.idx)) {
-					const predictLen = job.isLastLine
-						? Math.min(job.length, Math.max(4000, Math.round(job.text.length * 450)))
-						: job.length;
-					const predicted = predictLineAlignment(job.text, job.start, predictLen, {
-						lang: songLang,
-						romanLyric: job.romanLyric,
-						msPerWeight: localTempos.get(job.idx) ?? songMsPerWeight,
-					});
-					if (predicted.length) predictedByIndex.set(job.idx, predicted);
-				}
-			}
-		}
+		predictMissingLines();
 		emitProgress(true);
 		if (alignedByIndex.size === jobs.length) {
 			showStatus('已从缓存载入 ' + jobs.length + ' 行');
@@ -458,9 +702,140 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		}
 	}
 
+	const analyzeAudio = async rawBytes => {
+		const start = Date.now();
+		const title = songName || String(audioPath || '').split(/[\\/]/).pop() || songIdStr;
+		const clear = () => {
+			if (sequence === analysisSequence) setAnalysisProgress(null);
+		};
+		const onProgress = progress => {
+			if (sequence !== analysisSequence || signal?.aborted) return;
+			setAnalysisProgress({ ...progress, title, elapsedMs: Date.now() - start });
+		};
+		signal?.addEventListener?.('abort', clear, { once: true });
+		try {
+			onProgress({ stage: 'decode' });
+			const decoded = await decodeAudioChannels(rawBytes, true);
+			if (signal?.aborted) return new Map();
+			const results = await defaultNeriEngine.alignFullAudio({
+				signal, onProgress, ...decoded, lang: songLang,
+				lines: jobs.map(job => ({ time: job.start, duration: job.length, originalLyric: job.text })),
+			});
+			onProgress({ stage: 'done', completed: results.size, total: jobs.length });
+			return results;
+		} catch (err) {
+			onProgress({ stage: 'error', message: String(err?.message || err) });
+			throw err;
+		} finally {
+			signal?.removeEventListener?.('abort', clear);
+		}
+	};
+
 	const isLocalOnnxReady = () => localOnnxEnabled() && defaultNeriEngine.isReady();
 
 	if (online) {
+		const tryOnlinePreCacheAlign = async (requireComplete = true) => {
+			if (!cacheAlignEnabled() || !isLocalOnnxReady() || signal?.aborted) return null;
+			try {
+				const rawBytes = await readOnlineCachedAudioBytes(songId, { signal, requireComplete });
+				if (signal?.aborted || !rawBytes) return null;
+				showStatus('正在读取预缓存音频整首对齐…');
+				const results = await analyzeAudio(rawBytes);
+				if (signal?.aborted) return null;
+				let alignedFromCache = 0;
+				for (let jIdx = 0; jIdx < jobs.length; jIdx += 1) {
+					const spans = results.get(jIdx);
+					if (!Array.isArray(spans) || !spans.length) continue;
+					const job = jobs[jIdx];
+					alignedByIndex.set(job.idx, spans);
+					applyChorusTemplate(job, spans);
+					newlyAlignedCount += 1;
+					alignedFromCache += 1;
+				}
+				if (alignedFromCache > 0) {
+					const lineTexts = {};
+					for (const [lIdx, lJob] of jobsByIndex.entries()) {
+						if (alignedByIndex.has(lIdx)) lineTexts[lIdx] = lJob.text;
+					}
+					saveTimings(key, alignedByIndex, legacyKeys, {
+						songId: String(songId || ''),
+						songName,
+						artist,
+						mode: 'online',
+						lang: songLang,
+						totalLines: jobs.length,
+						lineTexts,
+					});
+					const finalYrc = buildHubertFaYrc(lines, alignedByIndex);
+					if (finalYrc) {
+						setSongYrcCache(cacheKey, finalYrc);
+						const payload = { yrc: { lyric: finalYrc }, source: { name: 'LyricAligner(端侧)', externalAligner: true } };
+						return { payload, finalYrc };
+					}
+				}
+			} catch (err) {
+				console.debug('[LyricAligner] Online pre-cache full-audio align failed, falling back to stream:', err);
+			}
+			return null;
+		};
+
+		const immediatePreCache = await tryOnlinePreCacheAlign(true);
+		if (immediatePreCache) {
+			if (immediatePreCache.finalYrc !== lastEmittedYrc) {
+				emitUpdate(immediatePreCache.payload);
+			}
+			showStatus('端侧预缓存对齐完成 ' + alignedByIndex.size + ' / ' + jobs.length + ' 行');
+			return immediatePreCache.payload;
+		}
+
+		// Background pre-cache poller: align full song once NCM finishes downloading the .uc/.idx pre-cache
+		const scheduleFn = (typeof window !== 'undefined' && typeof window.setTimeout === 'function')
+			? window.setTimeout.bind(window)
+			: (typeof setTimeout === 'function' ? setTimeout : null);
+		const clearFn = (typeof window !== 'undefined' && typeof window.clearTimeout === 'function')
+			? window.clearTimeout.bind(window)
+			: (typeof clearTimeout === 'function' ? clearTimeout : null);
+		if (scheduleFn && cacheAlignEnabled()) {
+			let pollTimer = null;
+			let pollAttempts = 0;
+			let pollStopped = false;
+			const stopPoller = () => {
+				pollStopped = true;
+				if (pollTimer !== null && clearFn) {
+					clearFn(pollTimer);
+					pollTimer = null;
+				}
+			};
+			if (signal && typeof signal.addEventListener === 'function') {
+				signal.addEventListener('abort', stopPoller, { once: true });
+			}
+			const tickPoll = async () => {
+				pollTimer = null;
+				if (pollStopped || signal?.aborted || !cacheAlignEnabled() || alignedByIndex.size === jobs.length) {
+					stopPoller();
+					return;
+				}
+				pollAttempts += 1;
+				const done = await tryOnlinePreCacheAlign(true);
+				if (pollStopped || signal?.aborted) {
+					stopPoller();
+					return;
+				}
+				if (done) {
+					stopPoller();
+					emitProgress(true);
+					showStatus('端侧预缓存对齐完成 ' + alignedByIndex.size + ' / ' + jobs.length + ' 行');
+					runtimeState.stopStream();
+					return;
+				}
+				if (pollAttempts < 20) {
+					pollTimer = scheduleFn(tickPoll, 1500);
+				} else {
+					stopPoller();
+				}
+			};
+			pollTimer = scheduleFn(tickPoll, 1500);
+		}
 		jobs.sort((a, b) => a.start - b.start);
 		const watcher = watchPlayback({
 			songId,
@@ -542,7 +917,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		return null;
 	}
 
-	if (isLocalOnnxReady() && audioPath) {
+	if (audioPath) {
 		const localBaseName = String(audioPath).split(/[\\/]/).pop() || '本地歌曲';
 		const localCacheId = songIdStr || ('local-' + localBaseName);
 		const localKey = timingKey(localCacheId, audioPath + '::' + fingerprint + JSON.stringify(jobs.map((j) => j.length)) + enSylTag);
@@ -568,29 +943,16 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 				}
 			}
 		}
+		if (!isLocalOnnxReady()) {
+			predictMissingLines();
+			emitProgress(true);
+			return null;
+		}
 		try {
-			let rawBytes = null;
-			if (typeof betterncm !== 'undefined' && typeof betterncm?.fs?.readFileBinary === 'function') {
-				rawBytes = await betterncm.fs.readFileBinary(audioPath);
-			} else if (typeof fetch === 'function') {
-				const fileUrl = 'file:///' + String(audioPath).replace(/\\/g, '/').replace(/^\/+/, '');
-				const resp = await fetch(fileUrl, signal ? { signal } : undefined);
-				if (resp?.ok) rawBytes = await resp.arrayBuffer();
-			}
+			const rawBytes = await readLocalBinaryFile(audioPath, { signal });
 			if (signal?.aborted) return null;
 			if (rawBytes) {
-				const pcm16k = await decodeAudioTo16kMono(rawBytes);
-				if (signal?.aborted) return null;
-				const localLines = jobs.map((j) => ({
-					time: j.start,
-					duration: j.length,
-					originalLyric: j.text,
-				}));
-				const results = await defaultNeriEngine.alignFullAudio({
-					pcm16k,
-					lines: localLines,
-					lang: songLang,
-				});
+				const results = await analyzeAudio(rawBytes);
 				if (signal?.aborted) return null;
 				for (let jIdx = 0; jIdx < jobs.length; jIdx += 1) {
 					const spans = results.get(jIdx);
@@ -638,6 +1000,9 @@ module.exports = {
 	skippedWordLyricSongs,
 	notifyExternalWordLyrics,
 	alignLyrics,
+	decodeUcBuffer,
+	findNcmCacheAudioFile,
+	readOnlineCachedAudioBytes,
 };
 
 		},
@@ -1929,6 +2294,7 @@ const crossPlatformEnabled = () => readSetting('cross-platform-enabled', 'true')
 const autoBestLyricsEnabled = () => readSetting('auto-best-lyrics', 'true') !== 'false';
 const enSyllablesEnabled = () => true;
 const localOnnxEnabled = () => readSetting('local-onnx-enabled', 'true') !== 'false';
+const cacheAlignEnabled = () => readSetting('cache-align-enabled', 'true') !== 'false';
 const getOnnxModelVariant = () => (
 	String(readSetting('onnx-model-variant', 'int8') || '').trim().toLowerCase() === 'fp32' ? 'fp32' : 'int8'
 );
@@ -1954,6 +2320,7 @@ const getPublicConfig = () => ({
 	amllEnabled: amllEnabled(),
 	crossPlatformEnabled: crossPlatformEnabled(),
 	localOnnxEnabled: localOnnxEnabled(),
+	cacheAlignEnabled: cacheAlignEnabled(),
 	localOnnxVariant: getOnnxModelVariant(),
 });
 const emitLyricAlignerEvent = (name, detail = {}) => {
@@ -2093,6 +2460,7 @@ module.exports = {
 	autoBestLyricsEnabled,
 	enSyllablesEnabled,
 	localOnnxEnabled,
+	cacheAlignEnabled,
 	getOnnxModelVariant,
 	getDefaultOnnxModelUrl,
 	getOnnxModelUrl,
@@ -2641,6 +3009,44 @@ if (localOnnxEnabled() && typeof window?.setTimeout === 'function') {
 registerSettingsPanel();
 
 		},
+		"./neri/audio.js": (require, module, exports) => {
+'use strict';
+
+const { SR, resampleTo16kMono } = require('./mel');
+
+// Only consume buffers owned by this decode operation. A view can share its
+// backing store with unrelated bytes, so isolate a partial range first.
+const audioBuffer = (data, consume = false) => {
+	const buffer = data.buffer || data;
+	const offset = data.byteOffset || 0;
+	if (consume && !offset && data.byteLength === buffer.byteLength) return buffer;
+	return buffer.slice(offset, offset + data.byteLength);
+};
+
+const decodeUcBuffer = (data, consume = false) => {
+	if (!data) return null;
+	const bytes = new Uint8Array(audioBuffer(data, consume));
+	for (let i = 0; i < bytes.length; i++) bytes[i] ^= 0xa3;
+	return bytes.buffer;
+};
+
+// Decoded channels belong to this job. Reuse the first plane for the mix.
+const mixChannels = (planes, sampleRate) => {
+	const mono = planes[0];
+	if (planes.length > 1) {
+		for (let c = 1; c < planes.length; c++) {
+			const channel = planes[c];
+			for (let i = 0; i < mono.length; i++) mono[i] += channel[i];
+		}
+		const scale = 1 / planes.length;
+		for (let i = 0; i < mono.length; i++) mono[i] *= scale;
+	}
+	return sampleRate === SR ? mono : resampleTo16kMono(mono, sampleRate, 1);
+};
+
+module.exports = { audioBuffer, decodeUcBuffer, mixChannels };
+
+		},
 		"./neri/browser-loader.js": (require, module, exports) => {
 'use strict';
 
@@ -2657,8 +3063,12 @@ const {
 	getOnnxPronUrl,
 	getOrtUrl,
 } = require('../config');
-const { resampleTo16kMono } = require('./mel');
+const { audioBuffer, mixChannels } = require('./audio');
 const { defaultNeriEngine } = require('./engine');
+
+const { startWorker } = require('./worker-client');
+const ortSources = new WeakMap();
+const wasmBlobs = new WeakMap();
 
 const DB_NAME = 'lyric-aligner-onnx-cache';
 const DB_VERSION = 1;
@@ -2686,7 +3096,15 @@ const memCache = new Map();
 const statusListeners = new Set();
 let initPromise = null;
 let loadedVariant = '';
+let activeWorker = null;
+const resetEngine = () => {
+	activeWorker = null;
+	loadedVariant = '';
+	defaultNeriEngine.configure({ runMel: null, pronBuffer: null });
+};
 let status = {
+	backend: 'none',
+	workerError: '',
 	state: 'idle',
 	variant: getOnnxModelVariant(),
 	hasModel: false,
@@ -2698,12 +3116,24 @@ let status = {
 const emitStatus = (patch = {}) => {
 	status = { ...status, ...patch };
 	const snapshot = { ...status };
+	if (patch.state && typeof betterncm !== 'undefined' && betterncm?.fs?.writeFileText) {
+		try {
+			const { state, backend, variant, workerError, message } = snapshot;
+			const report = { time: new Date().toISOString(), warmupMs: snapshot.warmupMs, state, backend, variant, workerHost: snapshot.workerHost, workerError, message };
+			Promise.resolve(betterncm.fs.writeFileText('LyricAligner-status.json', JSON.stringify(report))).catch(() => {});
+		} catch (_) {}
+	}
 	for (const fn of statusListeners) {
 		try {
 			fn(snapshot);
 		} catch (_) {}
 	}
 	return snapshot;
+};
+
+// Frequent analysis updates stay in memory and never write song data to disk.
+const setAnalysisProgress = analysis => {
+	if (analysis || status.analysis) emitStatus({ analysis });
 };
 
 const getLocalOnnxStatus = () => ({ ...status });
@@ -2855,6 +3285,9 @@ const refreshLocalOnnxCacheStatus = async () => {
 	const ortLoaded = Boolean(typeof window !== 'undefined' && window?.ort?.InferenceSession);
 	const ready = defaultNeriEngine.isReady() && loadedVariant === variant;
 	const variantLabel = variant === 'fp32' ? '标准版' : '轻量版';
+	if (status.variant === variant && (status.state === 'loading' || status.state === 'error')) {
+		return emitStatus({ hasModel, hasPron, ortLoaded });
+	}
 	if (ready) {
 		return emitStatus({ state: 'ready', variant, hasModel, hasPron, ortLoaded, message: `${variantLabel}模型已就绪，播放时自动逐字对齐` });
 	}
@@ -2922,6 +3355,7 @@ const evalOrtScriptText = (code) => {
 	const fn = new Function(`${code}\n;return typeof ort !== 'undefined' ? ort : (typeof globalThis !== 'undefined' ? globalThis.ort : undefined);`);
 	const mod = fn.call(typeof window !== 'undefined' ? window : globalThis);
 	if (mod && mod.InferenceSession) {
+		ortSources.set(mod, code);
 		if (typeof window !== 'undefined') window.ort = mod;
 		return true;
 	}
@@ -2946,6 +3380,7 @@ const tryLoadLocalOrtWeb = async () => {
 			if (simdBytes || baseBytes) {
 				wasmMap = {};
 				if (simdBytes) {
+					wasmBlobs.set(ort, new Blob([simdBytes], { type: 'application/wasm' }));
 					wasmMap['ort-wasm-simd.wasm'] = URL.createObjectURL(new Blob([simdBytes], { type: 'application/wasm' }));
 				}
 				if (baseBytes) {
@@ -3052,6 +3487,7 @@ const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_P
 						await loadScriptOnce(scriptUrl);
 						if (window.ort?.InferenceSession) {
 							ort = window.ort;
+							ortSources.set(ort, { url: scriptUrl });
 							break;
 						}
 					} catch (err) {
@@ -3087,7 +3523,9 @@ const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_P
 				await cachePut(KEY_ORT_WASM_SIMD, wasmBytes);
 			}
 			if (wasmBytes && isValidWasmMagic(wasmBytes) && ort.env?.wasm) {
-				const blobUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
+				const blob = new Blob([wasmBytes], { type: 'application/wasm' });
+				wasmBlobs.set(ort, blob);
+				const blobUrl = URL.createObjectURL(blob);
 				ort.env.wasm.wasmPaths = {
 					'ort-wasm-simd.wasm': blobUrl,
 					'ort-wasm.wasm': blobUrl,
@@ -3340,7 +3778,7 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 	const variantLabel = activeVariant === 'fp32' ? '标准版模型' : '轻量版模型';
 	initPromise = (async () => {
 		try {
-			emitStatus({ state: 'loading', variant: activeVariant, message: `正在准备${variantLabel}…` });
+			emitStatus({ state: 'loading', warmupMs: null, workerError: '', variant: activeVariant, message: `正在准备${variantLabel}…` });
 			const minModelBytes = fetchImpl ? 4 : 500 * 1024;
 			let modelBytes = forceDownload ? null : await cacheGet(modelKey);
 			if (modelBytes && !isValidOnnxModelBytes(modelBytes, { minBytes: minModelBytes })) {
@@ -3395,38 +3833,46 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 
 			const ort = await loadOrtWeb({ ortUrl, wasmPaths, fetchImpl, forceDownload });
 			emitStatus({ variant: activeVariant, ortLoaded: true, state: 'loading', message: '正在启动对齐引擎…' });
-			let session;
-			try {
-				session = await ort.InferenceSession.create(modelBytes, {
-					executionProviders: ['wasm'],
-				});
-			} catch (err) {
-				const msg = String(err?.message || err);
-				if (!/fetching of the wasm|no available backend/i.test(msg)) {
-					await cacheDelete(modelKey);
-					emitStatus({ hasModel: false });
-					throw new Error('模型文件损坏或不完整，已自动清理缓存，请重新点击「下载 / 加载」');
+			// A pre-existing page runtime cannot be cloned into the worker.
+			const source = ortSources.get(ort) || { url: ortUrl || getOrtUrl() };
+			let worker;
+			for (let attempt = 1; attempt <= 2; attempt++) {
+				try {
+					worker = await startWorker(source, ort.env.wasm.wasmPaths, modelBytes, pronBytes, err => {
+						if (!activeWorker || activeWorker !== worker) return;
+						resetEngine();
+						emitStatus({ state: 'error', backend: 'none', workerHost: '', workerError: err.message,
+							message: 'Worker 已停止，已停用模型推理。可手动重试。' });
+					}, wasmBlobs.get(ort), () => {
+						emitStatus({ state: 'loading', message: `正在后台预热${variantLabel}…` });
+					});
+					break;
+				} catch (err) {
+					const workerError = String(err?.message || err);
+					if (attempt === 1) {
+						emitStatus({ state: 'loading', workerError, message: 'Worker 启动失败，正在重试（2/2）…' });
+						if (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 300));
+						continue;
+					}
+					resetEngine();
+					// Only explicit model parse errors justify evicting cached weights.
+					const corrupt = /protobuf parsing failed|invalid protobuf|failed to parse (?:the )?model/i.test(workerError);
+					if (corrupt) await cacheDelete(modelKey);
+					emitStatus({ state: 'error', backend: 'none', workerHost: '', workerError, hasModel: !corrupt,
+						message: corrupt ? '模型文件损坏，已自动清理缓存，请重新加载。'
+							: 'Worker 两次启动失败，已停用模型推理。仍可使用音素预测和外部歌词源。' });
+					return false;
 				}
-				throw err;
 			}
-			const inputName = session.inputNames?.[0] || 'mel';
-			const outputName = session.outputNames?.[0] || 'output';
-
-			defaultNeriEngine.configure({
-				pronBuffer: pronBytes,
-				runMel: async (mel, dims) => {
-					const tensor = new ort.Tensor('float32', mel, dims);
-					const feeds = { [inputName]: tensor };
-					const outputs = await session.run(feeds);
-					const outTensor = outputs?.[outputName];
-					if (!outTensor?.data) throw new Error('ONNX 推理未返回输出数据');
-					return outTensor.data;
-				},
-			});
-
+			defaultNeriEngine.configure({ worker, runMel: null, pronBuffer: null });
+			activeWorker = worker;
 			loadedVariant = activeVariant;
 			emitStatus({
 				state: 'ready',
+				backend: 'worker',
+				workerError: '',
+				workerHost: worker.host,
+				warmupMs: worker.warmupMs,
 				variant: activeVariant,
 				hasModel: true,
 				hasPron: true,
@@ -3450,10 +3896,10 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 
 const clearLocalOnnxCache = async () => {
 	await cacheClear();
-	loadedVariant = '';
-	defaultNeriEngine.configure({ runMel: null, pronBuffer: null });
+	resetEngine();
 	return emitStatus({
 		state: 'idle',
+		backend: 'none', workerHost: '', workerError: '', warmupMs: null, analysis: null,
 		variant: getOnnxModelVariant(),
 		hasModel: false,
 		hasPron: false,
@@ -3461,40 +3907,41 @@ const clearLocalOnnxCache = async () => {
 	});
 };
 
-const decodeAudioTo16kMono = async (arrayBuffer) => {
+const decodeAudioChannels = async (arrayBuffer, consume = false) => {
 	const Ctx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext))
 		|| (typeof AudioContext !== 'undefined' ? AudioContext : null);
-	if (!Ctx) {
-		throw new Error('当前环境不支持 AudioContext 解码');
+	// Decoding does not need an output device. Let the browser's audio
+	// decoder resample to 16 kHz without opening a playback stream.
+	const Offline = typeof window !== 'undefined' && (window.OfflineAudioContext || window.webkitOfflineAudioContext);
+	let ctx;
+	if (Offline) {
+		try { ctx = new Offline(1, 1, 16000); } catch (_) {}
 	}
-	const ctx = new Ctx();
+	if (!ctx) {
+		if (!Ctx) throw new Error('当前环境不支持 AudioContext 解码');
+		try { ctx = new Ctx({ sampleRate: 16000 }); }
+		catch (_) { ctx = new Ctx(); }
+	}
 	try {
-		const copy = (arrayBuffer?.buffer && typeof arrayBuffer.buffer.slice === 'function')
-			? arrayBuffer.buffer.slice(arrayBuffer.byteOffset || 0, (arrayBuffer.byteOffset || 0) + (arrayBuffer.byteLength || 0))
-			: arrayBuffer.slice(0);
-		const audioBuf = await ctx.decodeAudioData(copy);
-		const numCh = Math.max(1, audioBuf.numberOfChannels || 1);
-		const len = audioBuf.length || 0;
-		const mono = new Float32Array(len);
-		for (let c = 0; c < numCh; c += 1) {
-			const chData = audioBuf.getChannelData(c);
-			for (let i = 0; i < len; i += 1) {
-				mono[i] += chData[i];
-			}
-		}
-		if (numCh > 1) {
-			const inv = 1 / numCh;
-			for (let i = 0; i < len; i += 1) mono[i] *= inv;
-		}
-		return resampleTo16kMono(mono, audioBuf.sampleRate, 1);
+		const audioBuf = await ctx.decodeAudioData(audioBuffer(arrayBuffer, consume));
+		const planes = Array.from({ length: audioBuf.numberOfChannels || 1 }, (_, c) => audioBuf.getChannelData(c));
+		return { planes, sampleRate: audioBuf.sampleRate };
 	} finally {
 		try {
-			await ctx.close();
+			await ctx.close?.();
 		} catch (_) {}
 	}
 };
 
+// Keep the public, non-consuming helper compatible with existing callers.
+const decodeAudioTo16kMono = async bytes => {
+	const { planes, sampleRate } = await decodeAudioChannels(bytes);
+	return mixChannels(planes, sampleRate);
+};
+
 module.exports = {
+	setAnalysisProgress,
+	decodeAudioChannels,
 	getLocalOnnxStatus,
 	subscribeLocalOnnxStatus,
 	refreshLocalOnnxCacheStatus,
@@ -3711,6 +4158,7 @@ const {
 	resampleTo16kMono,
 	computeLogMelWindow,
 } = require('./mel');
+const { audioBuffer, decodeUcBuffer, mixChannels } = require('./audio');
 const { parsePronBin } = require('./pron');
 const { ctcForceAlign } = require('./ctc-align');
 
@@ -3736,10 +4184,13 @@ const normalizeRms = (pcm16k, targetRms = 0.1, maxGain = 20) => {
 };
 
 const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
+	let backend = null;
 	let melRunner = typeof runMel === 'function' ? runMel : null;
 	let pronDict = pronBuffer ? parsePronBin(pronBuffer) : null;
 
-	const configure = ({ runMel: nextRunner, pronBuffer: nextPron, pronDict: nextDict } = {}) => {
+	const configure = ({ worker = null, runMel: nextRunner, pronBuffer: nextPron, pronDict: nextDict } = {}) => {
+		if (backend && backend !== worker) backend.dispose();
+		backend = worker;
 		if (nextRunner !== undefined) {
 			melRunner = typeof nextRunner === 'function' ? nextRunner : null;
 		}
@@ -3750,7 +4201,7 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 		}
 	};
 
-	const isReady = () => Boolean(melRunner && pronDict);
+	const isReady = () => backend ? backend.isReady() : Boolean(melRunner && pronDict);
 
 	const runWindow = async (pcm16k, offsetSamples) => {
 		const mel = computeLogMelWindow(pcm16k, offsetSamples, WIN_FRAMES);
@@ -3774,9 +4225,11 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 		return spans.length ? spans : null;
 	};
 
-	const alignFullAudio = async ({ pcm, pcm16k: preResampled, sampleRate = SR, channels = 1, lines = [], lang = 'zh' }) => {
+	const alignFullAudio = async ({ signal, onProgress, planes, pcm, pcm16k: preResampled, sampleRate = SR, channels = 1, lines = [], lang = 'zh' }) => {
 		if (!isReady() || !Array.isArray(lines) || !lines.length) return new Map();
-		const rawPcm16k = (preResampled && typeof preResampled.length === 'number')
+		if (signal?.aborted) return new Map();
+		onProgress?.({ stage: 'prepare' });
+		const rawPcm16k = planes ? mixChannels(planes, sampleRate) : (preResampled && typeof preResampled.length === 'number')
 			? preResampled
 			: resampleTo16kMono(pcm, sampleRate, channels);
 		if (!rawPcm16k.length) return new Map();
@@ -3785,13 +4238,21 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 		const totalFrames = Math.max(1, Math.ceil((pcm16k.length / SR) * 50));
 		const stitched = new Float32Array(totalFrames * 128);
 
+		const total = 1 + Math.ceil(Math.max(0, pcm16k.length - WIN_SAMPLES) / HOP_SAMPLES);
+		const reportWindow = completed => onProgress?.({ stage: 'inference', completed, total });
+		reportWindow(0);
 		if (pcm16k.length <= WIN_SAMPLES) {
+			if (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 0));
+			if (signal?.aborted) return new Map();
 			const wOut = await runWindow(pcm16k, 0);
 			stitched.set(wOut.subarray(0, Math.min(wOut.length, stitched.length)));
+			reportWindow(1);
 		} else {
 			let startSample = 0;
 			let windowIdx = 0;
 			while (startSample < pcm16k.length) {
+				if (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 0));
+				if (signal?.aborted) return new Map();
 				const wOut = await runWindow(pcm16k, startSample);
 				const baseFrame = Math.floor(startSample / (SR / 50));
 				const skipStart = windowIdx === 0 ? 0 : CROP_FRAMES;
@@ -3802,12 +4263,14 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 					if (dstF >= totalFrames) break;
 					stitched.set(wOut.subarray(f * 128, (f + 1) * 128), dstF * 128);
 				}
+				reportWindow(windowIdx + 1);
 				if (isLast) break;
 				startSample += HOP_SAMPLES;
 				windowIdx += 1;
 			}
 		}
 
+		onProgress?.({ stage: 'align', total: lines.length });
 		const results = new Map();
 		for (let i = 0; i < lines.length; i += 1) {
 			const line = lines[i];
@@ -3834,8 +4297,24 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 	return {
 		configure,
 		isReady,
-		alignLinePcm,
-		alignFullAudio,
+		// Exercise the same FFT, mel filters and ONNX session as real audio.
+		async warmup() {
+			const output = await runWindow(new Float32Array(WIN_SAMPLES), 0);
+			if (output.length !== OUT_FRAMES * 128) throw new Error('模型预热输出尺寸异常');
+		},
+		decodeCache: async (bytes, signal) => {
+			if (!backend) return decodeUcBuffer(bytes);
+			const buffer = audioBuffer(bytes, true);
+			return backend.call('decodeCache', { buffer, signal }, [buffer]);
+		},
+		alignLinePcm: args => backend ? backend.call('alignLinePcm', args) : alignLinePcm(args),
+		alignFullAudio: args => {
+			if (!backend) return alignFullAudio(args);
+			// Only the internal decoder hands over ownership. Callers supplying
+			// pcm16k or streaming samples may still need them after cancellation.
+			const transfer = args.planes ? [...new Set(args.planes.map(p => p.buffer))] : [];
+			return backend.call('alignFullAudio', args, transfer);
+		},
 	};
 };
 
@@ -4512,6 +4991,145 @@ const parsePronBin = (buffer) => {
 module.exports = {
 	parsePronBin,
 };
+
+		},
+		"./neri/worker-client.js": (require, module, exports) => {
+'use strict';
+
+// Inlined by scripts/bundle.cjs so BetterNCM only needs to load main.js.
+const workerCode = "/* LyricAligner — standalone BetterNCM plugin.\n * Single-side word-by-word lyric aligner powered by on-device Neri ONNX WASM,\n * frontend phoneme prediction, and AMLL/QQ/Kugou sources via window.rnpLyricAlignerBridge.\n */\n(() => {\n\t'use strict';\n\n\tconst __modules = {\n\t\t\"./neri/audio.js\": (require, module, exports) => {\n'use strict';\n\nconst { SR, resampleTo16kMono } = require('./mel');\n\n// Only consume buffers owned by this decode operation. A view can share its\n// backing store with unrelated bytes, so isolate a partial range first.\nconst audioBuffer = (data, consume = false) => {\n\tconst buffer = data.buffer || data;\n\tconst offset = data.byteOffset || 0;\n\tif (consume && !offset && data.byteLength === buffer.byteLength) return buffer;\n\treturn buffer.slice(offset, offset + data.byteLength);\n};\n\nconst decodeUcBuffer = (data, consume = false) => {\n\tif (!data) return null;\n\tconst bytes = new Uint8Array(audioBuffer(data, consume));\n\tfor (let i = 0; i < bytes.length; i++) bytes[i] ^= 0xa3;\n\treturn bytes.buffer;\n};\n\n// Decoded channels belong to this job. Reuse the first plane for the mix.\nconst mixChannels = (planes, sampleRate) => {\n\tconst mono = planes[0];\n\tif (planes.length > 1) {\n\t\tfor (let c = 1; c < planes.length; c++) {\n\t\t\tconst channel = planes[c];\n\t\t\tfor (let i = 0; i < mono.length; i++) mono[i] += channel[i];\n\t\t}\n\t\tconst scale = 1 / planes.length;\n\t\tfor (let i = 0; i < mono.length; i++) mono[i] *= scale;\n\t}\n\treturn sampleRate === SR ? mono : resampleTo16kMono(mono, sampleRate, 1);\n};\n\nmodule.exports = { audioBuffer, decodeUcBuffer, mixChannels };\n\n\t\t},\n\t\t\"./neri/ctc-align.js\": (require, module, exports) => {\n'use strict';\n\n// Clean-room MIT CTC Viterbi forced aligner for 50 fps [T, 128] outputs\n// (columns 0..126 are IPA logits with blank=0, column 127 is voicing log-odds).\nconst DEFAULT_NUM_CLASSES = 127;\nconst DEFAULT_STRIDE = 128;\nconst DEFAULT_FRAME_MS = 20;\nconst NEG_INF = -1e30;\n\nconst logSoftmaxFrames = (rawOut, frameCount, numClasses = DEFAULT_NUM_CLASSES, stride = DEFAULT_STRIDE) => {\n\tconst T = Math.max(0, Math.floor(frameCount));\n\tconst out = new Float32Array(T * numClasses);\n\tfor (let t = 0; t < T; t += 1) {\n\t\tconst srcBase = t * stride;\n\t\tconst dstBase = t * numClasses;\n\t\tlet maxVal = -Infinity;\n\t\tfor (let c = 0; c < numClasses; c += 1) {\n\t\t\tconst v = rawOut[srcBase + c];\n\t\t\tif (v > maxVal) maxVal = v;\n\t\t}\n\t\tlet sumExp = 0;\n\t\tfor (let c = 0; c < numClasses; c += 1) {\n\t\t\tsumExp += Math.exp(rawOut[srcBase + c] - maxVal);\n\t\t}\n\t\tconst logZ = maxVal + Math.log(sumExp > 0 ? sumExp : 1);\n\t\tfor (let c = 0; c < numClasses; c += 1) {\n\t\t\tout[dstBase + c] = rawOut[srcBase + c] - logZ;\n\t\t}\n\t}\n\treturn out;\n};\n\nconst ctcForceAlign = (\n\trawOut,\n\tunits,\n\t{\n\t\tlineStartMs = 0,\n\t\tframeCount,\n\t\tframeMs = DEFAULT_FRAME_MS,\n\t\tnumClasses = DEFAULT_NUM_CLASSES,\n\t\tstride = DEFAULT_STRIDE,\n\t\thasVoicingCol = true,\n\t} = {},\n) => {\n\tif (!rawOut || !Array.isArray(units) || units.length === 0) return [];\n\tconst maxFrames = Math.floor(rawOut.length / stride);\n\tconst T = Math.min(maxFrames, frameCount > 0 ? Math.floor(frameCount) : maxFrames);\n\tif (T <= 0) return [];\n\n\tconst activeUnits = units.filter((u) => u && Array.isArray(u.phones) && u.phones.length > 0);\n\tif (activeUnits.length === 0) return [];\n\n\t// Build CTC state sequence: [blank, p0, blank, p1, blank, ...]\n\tconst states = [0];\n\tconst stateUnit = [-1];\n\tfor (let u = 0; u < activeUnits.length; u += 1) {\n\t\tconst phones = activeUnits[u].phones;\n\t\tfor (let p = 0; p < phones.length; p += 1) {\n\t\t\tconst id = phones[p];\n\t\t\tif (id <= 0 || id >= numClasses) continue;\n\t\t\tstates.push(id);\n\t\t\tstateUnit.push(u);\n\t\t\tstates.push(0);\n\t\t\tstateUnit.push(-1);\n\t\t}\n\t}\n\tconst S = states.length;\n\tif (S <= 1) return [];\n\n\t// If audio is shorter than minimum required CTC frames, return empty\n\tlet minRequired = 0;\n\tfor (let s = 1; s < S; s += 2) {\n\t\tminRequired += 1;\n\t\tif (s + 2 < S && states[s] === states[s + 2]) minRequired += 1;\n\t}\n\tif (T < minRequired) return [];\n\n\tconst logProbs = logSoftmaxFrames(rawOut, T, numClasses, stride);\n\tconst backptr = new Uint8Array(T * S);\n\tlet prevDp = new Float32Array(S);\n\tlet currDp = new Float32Array(S);\n\tprevDp.fill(NEG_INF);\n\tprevDp[0] = logProbs[states[0]];\n\tif (S > 1) prevDp[1] = logProbs[states[1]];\n\n\tfor (let t = 1; t < T; t += 1) {\n\t\tconst lpBase = t * numClasses;\n\t\tconst bpBase = t * S;\n\t\tcurrDp.fill(NEG_INF);\n\n\t\tfor (let s = 0; s < S; s += 1) {\n\t\t\tlet best = prevDp[s];\n\t\t\tlet choice = 0; // stay\n\t\t\tif (s > 0 && prevDp[s - 1] > best) {\n\t\t\t\tbest = prevDp[s - 1];\n\t\t\t\tchoice = 1; // from s-1\n\t\t\t}\n\t\t\tif (s > 1 && states[s] !== 0 && states[s] !== states[s - 2] && prevDp[s - 2] > best) {\n\t\t\t\tbest = prevDp[s - 2];\n\t\t\t\tchoice = 2; // skip blank\n\t\t\t}\n\t\t\tif (best > NEG_INF * 0.5) {\n\t\t\t\tcurrDp[s] = best + logProbs[lpBase + states[s]];\n\t\t\t\tbackptr[bpBase + s] = choice;\n\t\t\t}\n\t\t}\n\n\t\tconst swap = prevDp;\n\t\tprevDp = currDp;\n\t\tcurrDp = swap;\n\t}\n\n\tlet endState = S - 1;\n\tif (S > 1 && prevDp[S - 2] > prevDp[S - 1]) {\n\t\tendState = S - 2;\n\t}\n\tif (prevDp[endState] <= NEG_INF * 0.5) return [];\n\n\tconst path = new Int32Array(T);\n\tlet cur = endState;\n\tfor (let t = T - 1; t >= 0; t -= 1) {\n\t\tpath[t] = cur;\n\t\tif (t > 0) {\n\t\t\tcur -= backptr[t * S + cur];\n\t\t}\n\t}\n\n\t// Collect first/last frame per active unit\n\tconst unitStart = new Int32Array(activeUnits.length).fill(-1);\n\tconst unitEnd = new Int32Array(activeUnits.length).fill(-1);\n\tfor (let t = 0; t < T; t += 1) {\n\t\tconst u = stateUnit[path[t]];\n\t\tif (u >= 0) {\n\t\t\tif (unitStart[u] < 0) unitStart[u] = t;\n\t\t\tunitEnd[u] = t;\n\t\t}\n\t}\n\n\t// Voicing-guided trim for final unit trailing silence\n\tif (hasVoicingCol && stride > numClasses) {\n\t\tconst lastIdx = activeUnits.length - 1;\n\t\tif (unitStart[lastIdx] >= 0) {\n\t\t\tlet f1 = unitEnd[lastIdx];\n\t\t\twhile (f1 > unitStart[lastIdx] && rawOut[f1 * stride + numClasses] < 0) {\n\t\t\t\tf1 -= 1;\n\t\t\t}\n\t\t\tunitEnd[lastIdx] = f1;\n\t\t}\n\t}\n\n\tconst maxMs = lineStartMs + T * frameMs;\n\tconst spans = [];\n\tlet prevEndMs = lineStartMs;\n\tfor (let u = 0; u < activeUnits.length; u += 1) {\n\t\tif (unitStart[u] < 0) continue;\n\t\tconst f0 = unitStart[u];\n\t\tconst f1 = Math.max(f0, unitEnd[u]);\n\t\tlet sMs = Math.round(lineStartMs + f0 * frameMs);\n\t\tlet eMs = Math.round(lineStartMs + (f1 + 1) * frameMs);\n\t\tif (sMs < prevEndMs) sMs = prevEndMs;\n\t\tif (eMs < sMs + frameMs) eMs = Math.min(maxMs, sMs + frameMs);\n\t\tif (eMs <= sMs) eMs = sMs + 1;\n\t\tprevEndMs = eMs;\n\t\tspans.push({\n\t\t\tstart_char: activeUnits[u].start_char,\n\t\t\tend_char: activeUnits[u].end_char,\n\t\t\tstart_ms: sMs,\n\t\t\tend_ms: eMs,\n\t\t});\n\t}\n\n\t// Gentle bridging: extend each non-final unit's end toward next start only when gap is small (<= 160ms)\n\tfor (let i = 0; i < spans.length - 1; i += 1) {\n\t\tconst gap = spans[i + 1].start_ms - spans[i].end_ms;\n\t\tif (gap > 0 && gap <= 160) {\n\t\t\tspans[i].end_ms = spans[i + 1].start_ms;\n\t\t}\n\t}\n\n\treturn spans;\n};\n\nmodule.exports = {\n\tDEFAULT_NUM_CLASSES,\n\tDEFAULT_STRIDE,\n\tDEFAULT_FRAME_MS,\n\tlogSoftmaxFrames,\n\tctcForceAlign,\n};\n\n\t\t},\n\t\t\"./neri/engine.js\": (require, module, exports) => {\n'use strict';\n\n// Clean-room MIT in-process Neri ONNX lyric alignment engine.\nconst {\n\tSR,\n\tMELS,\n\tWIN_FRAMES,\n\tOUT_FRAMES,\n\tFRAME_MS,\n\tresampleTo16kMono,\n\tcomputeLogMelWindow,\n} = require('./mel');\nconst { audioBuffer, decodeUcBuffer, mixChannels } = require('./audio');\nconst { parsePronBin } = require('./pron');\nconst { ctcForceAlign } = require('./ctc-align');\n\nconst WIN_SAMPLES = 20 * SR; // 320,000 samples (20s)\nconst HOP_SAMPLES = 16 * SR; // 256,000 samples (16s), 2s edge crop on overlap\nconst CROP_FRAMES = 100; // 2s @ 50 fps\n\nconst normalizeRms = (pcm16k, targetRms = 0.1, maxGain = 20) => {\n\tconst n = pcm16k ? pcm16k.length : 0;\n\tif (!n) return pcm16k;\n\tlet sumSq = 0;\n\tfor (let i = 0; i < n; i += 1) {\n\t\tconst v = pcm16k[i];\n\t\tsumSq += v * v;\n\t}\n\tconst rms = Math.sqrt(sumSq / n);\n\tif (rms <= 1e-5) return pcm16k;\n\tconst gain = Math.min(maxGain, targetRms / (rms + 1e-6));\n\tif (Math.abs(gain - 1) < 0.02) return pcm16k;\n\tconst out = new Float32Array(n);\n\tfor (let i = 0; i < n; i += 1) out[i] = pcm16k[i] * gain;\n\treturn out;\n};\n\nconst createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {\n\tlet backend = null;\n\tlet melRunner = typeof runMel === 'function' ? runMel : null;\n\tlet pronDict = pronBuffer ? parsePronBin(pronBuffer) : null;\n\n\tconst configure = ({ worker = null, runMel: nextRunner, pronBuffer: nextPron, pronDict: nextDict } = {}) => {\n\t\tif (backend && backend !== worker) backend.dispose();\n\t\tbackend = worker;\n\t\tif (nextRunner !== undefined) {\n\t\t\tmelRunner = typeof nextRunner === 'function' ? nextRunner : null;\n\t\t}\n\t\tif (nextDict !== undefined) {\n\t\t\tpronDict = nextDict || null;\n\t\t} else if (nextPron !== undefined) {\n\t\t\tpronDict = nextPron ? parsePronBin(nextPron) : null;\n\t\t}\n\t};\n\n\tconst isReady = () => backend ? backend.isReady() : Boolean(melRunner && pronDict);\n\n\tconst runWindow = async (pcm16k, offsetSamples) => {\n\t\tconst mel = computeLogMelWindow(pcm16k, offsetSamples, WIN_FRAMES);\n\t\tconst raw = await melRunner(mel, [1, MELS, WIN_FRAMES]);\n\t\tif (raw instanceof Float32Array) return raw;\n\t\tif (ArrayBuffer.isView(raw)) return new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4));\n\t\treturn Float32Array.from(raw);\n\t};\n\n\tconst alignLinePcm = async ({ pcm, sampleRate = 48000, channels = 1, lineStartMs = 0, lineLengthMs = 0, text = '', lang = 'zh' }) => {\n\t\tif (!isReady() || !text) return null;\n\t\tconst pcm16k = normalizeRms(resampleTo16kMono(pcm, sampleRate, channels));\n\t\tif (!pcm16k.length) return null;\n\t\tconst units = pronDict.textToUnits(text, lang);\n\t\tif (!units.length) return null;\n\n\t\tconst rawOut = await runWindow(pcm16k, 0);\n\t\tconst estFrames = Math.ceil((lineLengthMs > 0 ? lineLengthMs : (pcm16k.length / SR) * 1000) / FRAME_MS);\n\t\tconst frameCount = Math.max(1, Math.min(OUT_FRAMES, estFrames));\n\t\tconst spans = ctcForceAlign(rawOut, units, { lineStartMs, frameCount, frameMs: FRAME_MS });\n\t\treturn spans.length ? spans : null;\n\t};\n\n\tconst alignFullAudio = async ({ signal, onProgress, planes, pcm, pcm16k: preResampled, sampleRate = SR, channels = 1, lines = [], lang = 'zh' }) => {\n\t\tif (!isReady() || !Array.isArray(lines) || !lines.length) return new Map();\n\t\tif (signal?.aborted) return new Map();\n\t\tonProgress?.({ stage: 'prepare' });\n\t\tconst rawPcm16k = planes ? mixChannels(planes, sampleRate) : (preResampled && typeof preResampled.length === 'number')\n\t\t\t? preResampled\n\t\t\t: resampleTo16kMono(pcm, sampleRate, channels);\n\t\tif (!rawPcm16k.length) return new Map();\n\t\tconst pcm16k = normalizeRms(rawPcm16k);\n\n\t\tconst totalFrames = Math.max(1, Math.ceil((pcm16k.length / SR) * 50));\n\t\tconst stitched = new Float32Array(totalFrames * 128);\n\n\t\tconst total = 1 + Math.ceil(Math.max(0, pcm16k.length - WIN_SAMPLES) / HOP_SAMPLES);\n\t\tconst reportWindow = completed => onProgress?.({ stage: 'inference', completed, total });\n\t\treportWindow(0);\n\t\tif (pcm16k.length <= WIN_SAMPLES) {\n\t\t\tif (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 0));\n\t\t\tif (signal?.aborted) return new Map();\n\t\t\tconst wOut = await runWindow(pcm16k, 0);\n\t\t\tstitched.set(wOut.subarray(0, Math.min(wOut.length, stitched.length)));\n\t\t\treportWindow(1);\n\t\t} else {\n\t\t\tlet startSample = 0;\n\t\t\tlet windowIdx = 0;\n\t\t\twhile (startSample < pcm16k.length) {\n\t\t\t\tif (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 0));\n\t\t\t\tif (signal?.aborted) return new Map();\n\t\t\t\tconst wOut = await runWindow(pcm16k, startSample);\n\t\t\t\tconst baseFrame = Math.floor(startSample / (SR / 50));\n\t\t\t\tconst skipStart = windowIdx === 0 ? 0 : CROP_FRAMES;\n\t\t\t\tconst isLast = startSample + WIN_SAMPLES >= pcm16k.length;\n\t\t\t\tconst keepEnd = isLast ? OUT_FRAMES : OUT_FRAMES - CROP_FRAMES;\n\t\t\t\tfor (let f = skipStart; f < keepEnd; f += 1) {\n\t\t\t\t\tconst dstF = baseFrame + f;\n\t\t\t\t\tif (dstF >= totalFrames) break;\n\t\t\t\t\tstitched.set(wOut.subarray(f * 128, (f + 1) * 128), dstF * 128);\n\t\t\t\t}\n\t\t\t\treportWindow(windowIdx + 1);\n\t\t\t\tif (isLast) break;\n\t\t\t\tstartSample += HOP_SAMPLES;\n\t\t\t\twindowIdx += 1;\n\t\t\t}\n\t\t}\n\n\t\tonProgress?.({ stage: 'align', total: lines.length });\n\t\tconst results = new Map();\n\t\tfor (let i = 0; i < lines.length; i += 1) {\n\t\t\tconst line = lines[i];\n\t\t\tconst text = String(line?.originalLyric ?? line?.text ?? '').trim();\n\t\t\tif (!text) continue;\n\t\t\tconst startMs = Math.max(0, Number(line?.time ?? line?.start ?? 0));\n\t\t\tconst durMs = Math.max(20, Number(line?.duration ?? line?.length ?? 4000));\n\t\t\tconst f0 = Math.max(0, Math.floor(startMs / FRAME_MS));\n\t\t\tconst f1 = Math.min(totalFrames, Math.ceil((startMs + durMs) / FRAME_MS));\n\t\t\tif (f1 <= f0) continue;\n\t\t\tconst units = pronDict.textToUnits(text, lang);\n\t\t\tif (!units.length) continue;\n\t\t\tconst slice = stitched.subarray(f0 * 128, f1 * 128);\n\t\t\tconst spans = ctcForceAlign(slice, units, {\n\t\t\t\tlineStartMs: startMs,\n\t\t\t\tframeCount: f1 - f0,\n\t\t\t\tframeMs: FRAME_MS,\n\t\t\t});\n\t\t\tif (spans.length) results.set(i, spans);\n\t\t}\n\t\treturn results;\n\t};\n\n\treturn {\n\t\tconfigure,\n\t\tisReady,\n\t\t// Exercise the same FFT, mel filters and ONNX session as real audio.\n\t\tasync warmup() {\n\t\t\tconst output = await runWindow(new Float32Array(WIN_SAMPLES), 0);\n\t\t\tif (output.length !== OUT_FRAMES * 128) throw new Error('模型预热输出尺寸异常');\n\t\t},\n\t\tdecodeCache: async (bytes, signal) => {\n\t\t\tif (!backend) return decodeUcBuffer(bytes);\n\t\t\tconst buffer = audioBuffer(bytes, true);\n\t\t\treturn backend.call('decodeCache', { buffer, signal }, [buffer]);\n\t\t},\n\t\talignLinePcm: args => backend ? backend.call('alignLinePcm', args) : alignLinePcm(args),\n\t\talignFullAudio: args => {\n\t\t\tif (!backend) return alignFullAudio(args);\n\t\t\t// Only the internal decoder hands over ownership. Callers supplying\n\t\t\t// pcm16k or streaming samples may still need them after cancellation.\n\t\t\tconst transfer = args.planes ? [...new Set(args.planes.map(p => p.buffer))] : [];\n\t\t\treturn backend.call('alignFullAudio', args, transfer);\n\t\t},\n\t};\n};\n\nconst defaultNeriEngine = createNeriEngine();\n\nmodule.exports = {\n\tcreateNeriEngine,\n\tdefaultNeriEngine,\n};\n\n\t\t},\n\t\t\"./neri/mel.js\": (require, module, exports) => {\n'use strict';\n\n// Clean-room MIT implementation of 16 kHz mono resampling and 80-band HTK Log-Mel\n// spectrogram matching: SR=16000, HOP=160, N_FFT=512, WIN_LEN=400, MELS=80, fmin=30, fmax=7800.\nconst SR = 16000;\nconst HOP = 160;\nconst N_FFT = 512;\nconst N_BINS = (N_FFT >> 1) + 1; // 257\nconst MELS = 80;\nconst WIN_LEN = 400;\nconst WIN_PAD = (N_FFT - WIN_LEN) >> 1; // 56\nconst STFT_PAD = (N_FFT - HOP) >> 1; // 176\nconst WIN_FRAMES = 2000;\nconst OUT_FRAMES = 1000;\nconst FRAME_MS = 20;\n\nlet cachedHann = null;\nlet cachedMelBank = null;\nlet cachedBitRev = null;\nlet cachedTwCos = null;\nlet cachedTwSin = null;\n\nconst ensureFftTables = () => {\n\tif (cachedBitRev) return;\n\tcachedBitRev = new Uint16Array(N_FFT);\n\tconst bits = 9; // log2(512)\n\tfor (let i = 0; i < N_FFT; i += 1) {\n\t\tlet r = 0;\n\t\tfor (let b = 0; b < bits; b += 1) {\n\t\t\tr = (r << 1) | ((i >> b) & 1);\n\t\t}\n\t\tcachedBitRev[i] = r;\n\t}\n\tcachedTwCos = new Float32Array(N_FFT >> 1);\n\tcachedTwSin = new Float32Array(N_FFT >> 1);\n\tfor (let k = 0; k < (N_FFT >> 1); k += 1) {\n\t\tconst angle = (-2 * Math.PI * k) / N_FFT;\n\t\tcachedTwCos[k] = Math.cos(angle);\n\t\tcachedTwSin[k] = Math.sin(angle);\n\t}\n};\n\nconst fft512InPlace = (re, im) => {\n\tensureFftTables();\n\tfor (let i = 0; i < N_FFT; i += 1) {\n\t\tconst j = cachedBitRev[i];\n\t\tif (j > i) {\n\t\t\tconst tr = re[i];\n\t\t\tre[i] = re[j];\n\t\t\tre[j] = tr;\n\t\t\tconst ti = im[i];\n\t\t\tim[i] = im[j];\n\t\t\tim[j] = ti;\n\t\t}\n\t}\n\tfor (let size = 2; size <= N_FFT; size <<= 1) {\n\t\tconst half = size >> 1;\n\t\tconst step = N_FFT / size;\n\t\tfor (let i = 0; i < N_FFT; i += size) {\n\t\t\tfor (let j = 0; j < half; j += 1) {\n\t\t\t\tconst tw = j * step;\n\t\t\t\tconst wr = cachedTwCos[tw];\n\t\t\t\tconst wi = cachedTwSin[tw];\n\t\t\t\tconst u = i + j;\n\t\t\t\tconst v = u + half;\n\t\t\t\tconst xr = re[v] * wr - im[v] * wi;\n\t\t\t\tconst xi = re[v] * wi + im[v] * wr;\n\t\t\t\tre[v] = re[u] - xr;\n\t\t\t\tim[v] = im[u] - xi;\n\t\t\t\tre[u] += xr;\n\t\t\t\tim[u] += xi;\n\t\t\t}\n\t\t}\n\t}\n};\n\nconst ensureHannWindow = () => {\n\tif (cachedHann) return cachedHann;\n\t// Periodic Hann window matching torch.hann_window(400)\n\tcachedHann = new Float32Array(WIN_LEN);\n\tfor (let n = 0; n < WIN_LEN; n += 1) {\n\t\tcachedHann[n] = 0.5 * (1 - Math.cos((2 * Math.PI * n) / WIN_LEN));\n\t}\n\treturn cachedHann;\n};\n\nconst hzToMel = (f) => 2595 * Math.log10(1 + f / 700);\n\nconst ensureMelBank = () => {\n\tif (cachedMelBank) return cachedMelBank;\n\tconst mMin = hzToMel(30);\n\tconst mMax = hzToMel(7800);\n\tconst edges = new Float64Array(MELS + 2);\n\tfor (let i = 0; i < MELS + 2; i += 1) {\n\t\tedges[i] = mMin + ((mMax - mMin) * i) / (MELS + 1);\n\t}\n\tconst freqs = new Float64Array(N_BINS);\n\tfor (let k = 0; k < N_BINS; k += 1) {\n\t\tfreqs[k] = hzToMel(((SR / 2) * k) / (N_BINS - 1));\n\t}\n\t// Sparse representation for fast matrix multiply\n\tconst bank = new Array(MELS);\n\tfor (let m = 0; m < MELS; m += 1) {\n\t\tconst left = edges[m];\n\t\tconst center = edges[m + 1];\n\t\tconst right = edges[m + 2];\n\t\tconst upDen = center - left;\n\t\tconst downDen = right - center;\n\t\tconst idxs = [];\n\t\tconst wts = [];\n\t\tfor (let k = 0; k < N_BINS; k += 1) {\n\t\t\tconst fm = freqs[k];\n\t\t\tconst up = (fm - left) / upDen;\n\t\t\tconst down = (right - fm) / downDen;\n\t\t\tconst w = Math.min(up, down);\n\t\t\tif (w > 0) {\n\t\t\t\tidxs.push(k);\n\t\t\t\twts.push(w);\n\t\t\t}\n\t\t}\n\t\tbank[m] = {\n\t\t\tidxs: Uint16Array.from(idxs),\n\t\t\twts: Float32Array.from(wts),\n\t\t};\n\t}\n\tcachedMelBank = bank;\n\treturn bank;\n};\n\nconst resampleTo16kMono = (pcm, sampleRate, channels = 1) => {\n\tif (!pcm) return new Float32Array(0);\n\tconst sr = Number(sampleRate) > 0 ? Number(sampleRate) : SR;\n\tconst ch = Math.max(1, Math.floor(Number(channels) || 1));\n\tlet src;\n\tif (pcm instanceof Int16Array) {\n\t\tsrc = pcm;\n\t} else if (pcm instanceof Float32Array) {\n\t\tsrc = pcm;\n\t} else if (pcm instanceof ArrayBuffer) {\n\t\tsrc = new Int16Array(pcm);\n\t} else if (ArrayBuffer.isView(pcm)) {\n\t\tsrc = new Int16Array(pcm.buffer, pcm.byteOffset, Math.floor(pcm.byteLength / 2));\n\t} else {\n\t\treturn new Float32Array(0);\n\t}\n\tconst isI16 = src instanceof Int16Array;\n\tconst scale = isI16 ? 1 / 32768 : 1;\n\tconst nFrames = Math.floor(src.length / ch);\n\tif (nFrames <= 0) return new Float32Array(0);\n\n\tconst mono = new Float32Array(nFrames);\n\tif (ch === 1) {\n\t\tfor (let i = 0; i < nFrames; i += 1) mono[i] = src[i] * scale;\n\t} else {\n\t\tconst inv = scale / ch;\n\t\tfor (let i = 0; i < nFrames; i += 1) {\n\t\t\tlet sum = 0;\n\t\t\tconst base = i * ch;\n\t\t\tfor (let c = 0; c < ch; c += 1) sum += src[base + c];\n\t\t\tmono[i] = sum * inv;\n\t\t}\n\t}\n\n\tif (Math.abs(sr - SR) < 1) return mono;\n\tconst outLen = Math.max(0, Math.round((nFrames * SR) / sr));\n\tif (outLen === 0) return new Float32Array(0);\n\tconst out = new Float32Array(outLen);\n\tconst ratio = sr / SR;\n\tconst last = nFrames - 1;\n\tfor (let i = 0; i < outLen; i += 1) {\n\t\tconst pos = i * ratio;\n\t\tconst i0 = Math.floor(pos);\n\t\tconst i1 = i0 < last ? i0 + 1 : last;\n\t\tconst frac = pos - i0;\n\t\tout[i] = mono[i0] + (mono[i1] - mono[i0]) * frac;\n\t}\n\treturn out;\n};\n\nconst computeLogMelWindow = (pcm16k, offsetSamples = 0, numFrames = WIN_FRAMES) => {\n\tconst frames = Math.max(1, Math.floor(numFrames));\n\tconst out = new Float32Array(MELS * frames);\n\tconst hann = ensureHannWindow();\n\tconst melBank = ensureMelBank();\n\tconst re = new Float32Array(N_FFT);\n\tconst im = new Float32Array(N_FFT);\n\tconst power = new Float32Array(N_BINS);\n\tconst srcLen = pcm16k ? pcm16k.length : 0;\n\n\t// Matches: x_pad = pad(x, (176, 336)); torch.stft(x_pad, 512, 160, 400, hann(400), center=False)\n\tfor (let t = 0; t < frames; t += 1) {\n\t\tre.fill(0);\n\t\tim.fill(0);\n\t\tconst baseInPadded = t * HOP;\n\t\tfor (let n = 0; n < WIN_LEN; n += 1) {\n\t\t\tconst srcIdx = offsetSamples + baseInPadded + WIN_PAD + n - STFT_PAD;\n\t\t\tif (srcIdx >= 0 && srcIdx < srcLen) {\n\t\t\t\tre[WIN_PAD + n] = pcm16k[srcIdx] * hann[n];\n\t\t\t}\n\t\t}\n\t\tfft512InPlace(re, im);\n\t\tfor (let k = 0; k < N_BINS; k += 1) {\n\t\t\tpower[k] = re[k] * re[k] + im[k] * im[k];\n\t\t}\n\t\tfor (let m = 0; m < MELS; m += 1) {\n\t\t\tconst band = melBank[m];\n\t\t\tconst idxs = band.idxs;\n\t\t\tconst wts = band.wts;\n\t\t\tlet acc = 0;\n\t\t\tfor (let j = 0; j < idxs.length; j += 1) {\n\t\t\t\tacc += power[idxs[j]] * wts[j];\n\t\t\t}\n\t\t\tconst clamped = acc > 1e-6 ? acc : 1e-6;\n\t\t\tout[m * frames + t] = (Math.log(clamped) + 4) * 0.25;\n\t\t}\n\t}\n\treturn out;\n};\n\nmodule.exports = {\n\tSR,\n\tHOP,\n\tN_FFT,\n\tMELS,\n\tWIN_LEN,\n\tWIN_FRAMES,\n\tOUT_FRAMES,\n\tFRAME_MS,\n\tresampleTo16kMono,\n\tcomputeLogMelWindow,\n};\n\n\t\t},\n\t\t\"./neri/pron.js\": (require, module, exports) => {\n'use strict';\n\n// Clean-room MIT binary reader for NPR1 pronunciation tables (nla-pron-v3.bin).\nconst DIGIT_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];\nconst SMALL_KANA = new Set(['ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ヮ', 'ヵ', 'ヶ']);\nconst HAN_CHAR_RE = /[\\u3400-\\u9fff]/;\nconst LATIN_WORD_RE = /[A-Za-z0-9][A-Za-z0-9'’]*/g;\nconst KANA_CHAR_RE = /[\\u3040-\\u30ffー]/;\nconst HA_WORD_NEXT = new Set('じずなるしやらねれげくぐがか');\nconst HE_WORD_NEXT = new Set('やんこ');\n\nconst toKatakanaChar = (ch) => {\n\tconst code = ch.charCodeAt(0);\n\treturn (code >= 0x3041 && code <= 0x3096) ? String.fromCharCode(code + 0x60) : ch;\n};\n\nconst toBytes = (input) => {\n\tif (input instanceof Uint8Array) return input;\n\tif (input instanceof ArrayBuffer) return new Uint8Array(input);\n\tif (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);\n\tif (input && typeof input.byteLength === 'number') {\n\t\tif (input.buffer && typeof input.byteOffset === 'number') {\n\t\t\treturn new Uint8Array(input.buffer, input.byteOffset, input.byteLength);\n\t\t}\n\t\treturn new Uint8Array(input);\n\t}\n\tthrow new TypeError('parsePronBin expects an ArrayBuffer or Uint8Array');\n};\n\nconst readAscii = (bytes, start, len) => {\n\tlet s = '';\n\tfor (let i = 0; i < len; i += 1) s += String.fromCharCode(bytes[start + i]);\n\treturn s;\n};\n\nconst readUtf16Le = (bytes, start, codeUnits) => {\n\tlet s = '';\n\tfor (let i = 0; i < codeUnits; i += 1) {\n\t\tconst p = start + i * 2;\n\t\ts += String.fromCharCode(bytes[p] | (bytes[p + 1] << 8));\n\t}\n\treturn s;\n};\n\nconst decodeLow8Kana = (bytes, start, len) => {\n\tlet s = '';\n\tfor (let i = 0; i < len; i += 1) {\n\t\tconst b = bytes[start + i];\n\t\ts += b === 0 ? '^' : String.fromCharCode(0x3000 | b);\n\t}\n\treturn s;\n};\n\nconst splitMoras = (katakana) => katakana.match(/.[ァィゥェォャュョヮー]*/g) || [];\n\nconst parsePronBin = (buffer) => {\n\tconst bytes = toBytes(buffer);\n\tif (bytes.length < 8) {\n\t\tthrow new Error('NPR1 buffer too small');\n\t}\n\tconst magic = readAscii(bytes, 0, 4);\n\tif (magic !== 'NPR1') {\n\t\tthrow new Error(`Invalid pronunciation table magic: ${magic}`);\n\t}\n\n\tconst view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n\tlet pos = 4;\n\n\tconst readU32 = () => {\n\t\tconst v = view.getUint32(pos, true);\n\t\tpos += 4;\n\t\treturn v;\n\t};\n\tconst readBlob = () => {\n\t\tconst len = readU32();\n\t\tconst start = pos;\n\t\tpos += len;\n\t\treturn { start, len };\n\t};\n\n\t// --- Chinese section ---\n\tconst numSyl = readU32();\n\tconst sylBlob = readBlob();\n\tconst sylTable = new Array(numSyl);\n\tlet sp = sylBlob.start;\n\tfor (let i = 0; i < numSyl; i += 1) {\n\t\tconst slen = bytes[sp++];\n\t\tconst ids = new Uint8Array(slen);\n\t\tfor (let j = 0; j < slen; j += 1) ids[j] = bytes[sp++];\n\t\tsylTable[i] = ids;\n\t}\n\tconst hanCount = 0xA000 - 0x3400;\n\tconst hanTable = new Uint16Array(hanCount);\n\tfor (let i = 0; i < hanCount; i += 1) {\n\t\thanTable[i] = view.getUint16(pos + i * 2, true);\n\t}\n\tpos += hanCount * 2;\n\n\t// --- English section ---\n\tconst numEnWords = readU32();\n\tconst enWordLens = readBlob();\n\tconst enWordsBlob = readBlob();\n\tconst enPhoneLens = readBlob();\n\tconst enPhonesBlob = readBlob();\n\n\tconst enWordOffs = new Uint32Array(numEnWords);\n\tconst enPhoneOffs = new Uint32Array(numEnWords);\n\tlet wOff = enWordsBlob.start;\n\tlet pOff = enPhonesBlob.start;\n\tfor (let i = 0; i < numEnWords; i += 1) {\n\t\tenWordOffs[i] = wOff;\n\t\tenPhoneOffs[i] = pOff;\n\t\twOff += bytes[enWordLens.start + i];\n\t\tpOff += bytes[enPhoneLens.start + i];\n\t}\n\n\tconst numSpell = readU32();\n\tconst spellBlob = readBlob();\n\tconst spellRules = new Array(numSpell);\n\tlet rp = spellBlob.start;\n\tfor (let i = 0; i < numSpell; i += 1) {\n\t\tconst klen = bytes[rp++];\n\t\tconst key = readAscii(bytes, rp, klen);\n\t\trp += klen;\n\t\tconst vlen = bytes[rp++];\n\t\tconst val = Array.from(bytes.subarray(rp, rp + vlen));\n\t\trp += vlen;\n\t\tspellRules[i] = [key, val];\n\t}\n\n\t// --- Japanese Kana section (U+30A0..U+30FF) ---\n\tconst kanaBlob = readBlob();\n\tconst kanaTable = new Array(96);\n\tlet kp = kanaBlob.start;\n\tfor (let i = 0; i < 96; i += 1) {\n\t\tconst klen = bytes[kp++];\n\t\tkanaTable[i] = Array.from(bytes.subarray(kp, kp + klen));\n\t\tkp += klen;\n\t}\n\tconst vowelsBlob = readBlob();\n\tconst vowelSet = new Set(bytes.subarray(vowelsBlob.start, vowelsBlob.start + vowelsBlob.len));\n\tconst jSibBlob = readBlob();\n\tconst jPhone = jSibBlob.len > 0 ? bytes[jSibBlob.start] : -1;\n\tconst sibSet = new Set(bytes.subarray(jSibBlob.start + 1, jSibBlob.start + jSibBlob.len));\n\n\t// --- Japanese Kanji reading table (optional trailing section) ---\n\tconst jaKanjiMap = new Map();\n\tif (pos + 4 <= bytes.length) {\n\t\tconst numJa = readU32();\n\t\tif (numJa > 0 && pos + 4 <= bytes.length) {\n\t\t\tconst jaLenBlob = readBlob();\n\t\t\tconst jaKeyBlob = readBlob();\n\t\t\tconst jaFollowBlob = readBlob();\n\t\t\tconst jaReadLenBlob = readBlob();\n\t\t\tconst jaReadBlob = readBlob();\n\t\t\tconst jaWeightBlob = readBlob();\n\n\t\t\tlet kPos = jaKeyBlob.start;\n\t\t\tlet fPos = jaFollowBlob.start;\n\t\t\tlet rPos = jaReadBlob.start;\n\t\t\tfor (let i = 0; i < numJa; i += 1) {\n\t\t\t\tconst lb = bytes[jaLenBlob.start + i];\n\t\t\t\tconst kLen = lb >> 4;\n\t\t\t\tconst fLen = lb & 0x0f;\n\t\t\t\tconst rLen = bytes[jaReadLenBlob.start + i];\n\t\t\t\tconst kanji = readUtf16Le(bytes, kPos, kLen);\n\t\t\t\tkPos += kLen * 2;\n\t\t\t\tconst follow = decodeLow8Kana(bytes, fPos, fLen);\n\t\t\t\tfPos += fLen;\n\t\t\t\tconst reading = decodeLow8Kana(bytes, rPos, rLen);\n\t\t\t\trPos += rLen;\n\t\t\t\tconst weight = bytes[jaWeightBlob.start + i];\n\t\t\t\tlet list = jaKanjiMap.get(kanji);\n\t\t\t\tif (!list) {\n\t\t\t\t\tlist = [];\n\t\t\t\t\tjaKanjiMap.set(kanji, list);\n\t\t\t\t}\n\t\t\t\tlist.push({ follow, reading, weight });\n\t\t\t}\n\t\t}\n\t}\n\n\tconst lookupZh = (ch) => {\n\t\tif (!ch) return [];\n\t\tconst code = ch.charCodeAt(0);\n\t\tif (code < 0x3400 || code >= 0xA000) return [];\n\t\tconst sylIdx = hanTable[code - 0x3400];\n\t\tif (!sylIdx || sylIdx >= sylTable.length) return [];\n\t\treturn Array.from(sylTable[sylIdx]);\n\t};\n\n\tconst findEnWord = (word) => {\n\t\tlet lo = 0;\n\t\tlet hi = numEnWords - 1;\n\t\twhile (lo <= hi) {\n\t\t\tconst mid = (lo + hi) >> 1;\n\t\t\tconst start = enWordOffs[mid];\n\t\t\tconst len = bytes[enWordLens.start + mid];\n\t\t\tlet cmp = 0;\n\t\t\tconst minLen = Math.min(len, word.length);\n\t\t\tfor (let i = 0; i < minLen; i += 1) {\n\t\t\t\tconst diff = bytes[start + i] - word.charCodeAt(i);\n\t\t\t\tif (diff !== 0) {\n\t\t\t\t\tcmp = diff;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (cmp === 0) cmp = len - word.length;\n\t\t\tif (cmp === 0) {\n\t\t\t\tconst ps = enPhoneOffs[mid];\n\t\t\t\tconst pl = bytes[enPhoneLens.start + mid];\n\t\t\t\treturn Array.from(bytes.subarray(ps, ps + pl));\n\t\t\t}\n\t\t\tif (cmp < 0) lo = mid + 1;\n\t\t\telse hi = mid - 1;\n\t\t}\n\t\treturn null;\n\t};\n\n\tconst lookupEn = (rawWord) => {\n\t\tconst w = String(rawWord ?? '').toLowerCase().replace(/’/g, \"'\");\n\t\tif (!w) return [];\n\t\tif (/^\\d+$/.test(w)) {\n\t\t\tconst out = [];\n\t\t\tfor (let i = 0; i < w.length; i += 1) {\n\t\t\t\tconst d = findEnWord(DIGIT_WORDS[Number(w[i])]);\n\t\t\t\tif (d) out.push(...d);\n\t\t\t}\n\t\t\treturn out;\n\t\t}\n\t\tconst trimmed = w.replace(/^'+|'+$/g, '');\n\t\tconst candidates = [w, trimmed];\n\t\tif (w.endsWith(\"in'\") || w.endsWith('in')) candidates.push(trimmed + 'g');\n\t\tcandidates.push(w.replace(/'/g, ''));\n\t\tfor (const q of candidates) {\n\t\t\tif (!q) continue;\n\t\t\tconst hit = findEnWord(q);\n\t\t\tif (hit) return hit;\n\t\t}\n\t\t// Fallback spelling rules\n\t\tlet rest = w.replace(/'/g, '');\n\t\tconst out = [];\n\t\twhile (rest.length > 0) {\n\t\t\tlet matched = false;\n\t\t\tfor (let i = 0; i < spellRules.length; i += 1) {\n\t\t\t\tconst [k, v] = spellRules[i];\n\t\t\t\tif (k && rest.startsWith(k)) {\n\t\t\t\t\tout.push(...v);\n\t\t\t\t\trest = rest.slice(k.length);\n\t\t\t\t\tmatched = true;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (!matched) rest = rest.slice(1);\n\t\t}\n\t\treturn out;\n\t};\n\n\tconst kanaToIds = (katakana) => {\n\t\tconst out = [];\n\t\tfor (let i = 0; i < katakana.length; i += 1) {\n\t\t\tconst ch = katakana[i];\n\t\t\tconst code = ch.charCodeAt(0);\n\t\t\tif (code < 0x30A0 || code > 0x30FF) continue;\n\t\t\tlet v = kanaTable[code - 0x30A0];\n\t\t\tif (!v || !v.length) continue;\n\t\t\tif (SMALL_KANA.has(ch) && out.length > 0) {\n\t\t\t\tif (vowelSet.has(out[out.length - 1])) out.pop();\n\t\t\t\tif (v[0] === jPhone && out.length > 0 && sibSet.has(out[out.length - 1])) {\n\t\t\t\t\tv = v.slice(1);\n\t\t\t\t}\n\t\t\t}\n\t\t\tfor (let j = 0; j < v.length; j += 1) out.push(v[j]);\n\t\t}\n\t\treturn out;\n\t};\n\n\tconst lookupJaKanjiRun = (kanjiRun, followingHira) => {\n\t\tconst readings = new Array(kanjiRun.length).fill('');\n\t\tlet i = 0;\n\t\twhile (i < kanjiRun.length) {\n\t\t\tlet bestLen = 0;\n\t\t\tlet bestReading = '';\n\t\t\tconst maxL = Math.min(kanjiRun.length - i, 6);\n\t\t\tfor (let len = maxL; len >= 1; len -= 1) {\n\t\t\t\tconst piece = kanjiRun.slice(i, i + len);\n\t\t\t\tconst entries = jaKanjiMap.get(piece);\n\t\t\t\tif (!entries) continue;\n\t\t\t\tconst isEnd = (i + len === kanjiRun.length);\n\t\t\t\tlet bestScore = -1;\n\t\t\t\tlet pick = '';\n\t\t\t\tfor (const e of entries) {\n\t\t\t\t\tconst followMatch = !e.follow || (e.follow === '^' ? isEnd : (isEnd && followingHira.startsWith(e.follow)));\n\t\t\t\t\tif (followMatch && e.weight > bestScore) {\n\t\t\t\t\t\tbestScore = e.weight;\n\t\t\t\t\t\tpick = e.reading;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tif (pick) {\n\t\t\t\t\tbestLen = len;\n\t\t\t\t\tbestReading = pick;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (bestLen > 0) {\n\t\t\t\tconst moras = splitMoras(bestReading);\n\t\t\t\tfor (let k = 0; k < bestLen; k += 1) {\n\t\t\t\t\tconst a = Math.floor((moras.length * k) / bestLen);\n\t\t\t\t\tconst b = Math.floor((moras.length * (k + 1)) / bestLen);\n\t\t\t\t\treadings[i + k] = moras.slice(a, b).join('');\n\t\t\t\t}\n\t\t\t\ti += bestLen;\n\t\t\t} else {\n\t\t\t\ti += 1;\n\t\t\t}\n\t\t}\n\t\treturn readings;\n\t};\n\n\tconst textToUnits = (rawText, lang = 'zh') => {\n\t\tconst text = String(rawText ?? '');\n\t\tif (!text) return [];\n\t\tconst isJa = lang === 'ja';\n\t\tconst units = [];\n\n\t\t// Pre-index Latin words so each word maps cleanly to a single unit\n\t\tconst latinSpans = [];\n\t\tLATIN_WORD_RE.lastIndex = 0;\n\t\tlet lm;\n\t\twhile ((lm = LATIN_WORD_RE.exec(text)) !== null) {\n\t\t\tlatinSpans.push({ start: lm.index, end: lm.index + lm[0].length, text: lm[0] });\n\t\t}\n\t\tlet latinPtr = 0;\n\n\t\tlet i = 0;\n\t\twhile (i < text.length) {\n\t\t\tif (latinPtr < latinSpans.length && i === latinSpans[latinPtr].start) {\n\t\t\t\tconst sp = latinSpans[latinPtr++];\n\t\t\t\tunits.push({\n\t\t\t\t\tstart_char: sp.start,\n\t\t\t\t\tend_char: sp.end,\n\t\t\t\t\ttext: sp.text,\n\t\t\t\t\tphones: lookupEn(sp.text),\n\t\t\t\t});\n\t\t\t\ti = sp.end;\n\t\t\t\tcontinue;\n\t\t\t}\n\n\t\t\tconst ch = text[i];\n\t\t\tif (HAN_CHAR_RE.test(ch)) {\n\t\t\t\tif (isJa && jaKanjiMap.size > 0) {\n\t\t\t\t\tlet runEnd = i + 1;\n\t\t\t\t\twhile (runEnd < text.length && HAN_CHAR_RE.test(text[runEnd])) runEnd += 1;\n\t\t\t\t\tlet hiraEnd = runEnd;\n\t\t\t\t\twhile (hiraEnd < text.length && text.charCodeAt(hiraEnd) >= 0x3041 && text.charCodeAt(hiraEnd) <= 0x3096) hiraEnd += 1;\n\t\t\t\t\tconst kanjiRun = text.slice(i, runEnd);\n\t\t\t\t\tconst followHira = text.slice(runEnd, hiraEnd);\n\t\t\t\t\tconst readings = lookupJaKanjiRun(kanjiRun, followHira);\n\t\t\t\t\tfor (let k = 0; k < kanjiRun.length; k += 1) {\n\t\t\t\t\t\tconst phones = readings[k] ? kanaToIds(readings[k]) : lookupZh(kanjiRun[k]);\n\t\t\t\t\t\tunits.push({\n\t\t\t\t\t\t\tstart_char: i + k,\n\t\t\t\t\t\t\tend_char: i + k + 1,\n\t\t\t\t\t\t\ttext: kanjiRun[k],\n\t\t\t\t\t\t\tphones,\n\t\t\t\t\t\t});\n\t\t\t\t\t}\n\t\t\t\t\ti = runEnd;\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n\t\t\t\tunits.push({\n\t\t\t\t\tstart_char: i,\n\t\t\t\t\tend_char: i + 1,\n\t\t\t\t\ttext: ch,\n\t\t\t\t\tphones: lookupZh(ch),\n\t\t\t\t});\n\t\t\t\ti += 1;\n\t\t\t\tcontinue;\n\t\t\t}\n\n\t\t\tif (KANA_CHAR_RE.test(ch)) {\n\t\t\t\tlet kEnd = i + 1;\n\t\t\t\twhile (kEnd < text.length && (SMALL_KANA.has(text[kEnd]) || text[kEnd] === 'ー')) {\n\t\t\t\t\tkEnd += 1;\n\t\t\t\t}\n\t\t\t\tlet kata = '';\n\t\t\t\tfor (let p = i; p < kEnd; p += 1) {\n\t\t\t\t\tconst c = text[p];\n\t\t\t\t\tconst prev = p > 0 ? text[p - 1] : ' ';\n\t\t\t\t\tconst next = p + 1 < text.length ? text[p + 1] : ' ';\n\t\t\t\t\tif (c === 'は' && (HAN_CHAR_RE.test(prev) || !HA_WORD_NEXT.has(next))) {\n\t\t\t\t\t\tkata += 'ワ';\n\t\t\t\t\t} else if (c === 'へ' && prev !== ' ' && !HE_WORD_NEXT.has(next)) {\n\t\t\t\t\t\tkata += 'エ';\n\t\t\t\t\t} else {\n\t\t\t\t\t\tkata += toKatakanaChar(c);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tunits.push({\n\t\t\t\t\tstart_char: i,\n\t\t\t\t\tend_char: kEnd,\n\t\t\t\t\ttext: text.slice(i, kEnd),\n\t\t\t\t\tphones: kanaToIds(kata),\n\t\t\t\t});\n\t\t\t\ti = kEnd;\n\t\t\t\tcontinue;\n\t\t\t}\n\n\t\t\ti += 1;\n\t\t}\n\t\treturn units;\n\t};\n\n\treturn {\n\t\tlookupZh,\n\t\tlookupEn,\n\t\tlookupKana: (str) => kanaToIds(Array.from(String(str ?? ''), toKatakanaChar).join('')),\n\t\ttextToUnits,\n\t\tstats: {\n\t\t\tzhSyllables: numSyl,\n\t\t\tenWords: numEnWords,\n\t\t\tspellRules: numSpell,\n\t\t\tjaKanjiKeys: jaKanjiMap.size,\n\t\t},\n\t};\n};\n\nmodule.exports = {\n\tparsePronBin,\n};\n\n\t\t},\n\t\t\"./neri/runner.js\": (require, module, exports) => {\n'use strict';\n\nconst createRunner = async (ort, modelBytes) => {\n\tconst session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });\n\tconst input = session.inputNames?.[0] || 'mel';\n\tconst output = session.outputNames?.[0] || 'output';\n\treturn async (mel, dims) => {\n\t\tconst tensor = new ort.Tensor('float32', mel, dims);\n\t\tconst outputs = await session.run({ [input]: tensor });\n\t\tconst data = outputs?.[output]?.data;\n\t\tif (!data) throw new Error('ONNX 推理未返回输出数据');\n\t\treturn data;\n\t};\n};\n\nmodule.exports = { createRunner };\n\n\t\t},\n\t\t\"./neri/worker.js\": (require, module, exports) => {\n'use strict';\n\nconst { defaultNeriEngine: engine } = require('./engine');\nconst { decodeUcBuffer } = require('./audio');\nconst { createRunner } = require('./runner');\n\nconst active = new Map();\nself.onmessage = async ({ data: { id, method, args } }) => {\n\tif (method === 'cancel') {\n\t\tactive.get(id)?.abort();\n\t\treturn;\n\t}\n\tconst controller = new AbortController();\n\tactive.set(id, controller);\n\ttry {\n\t\tlet result;\n\t\tconst onProgress = progress => self.postMessage({ id, progress });\n\t\tif (method === 'init') {\n\t\t\tconst { modelBytes, pronBytes, wasmBlob } = args;\n\t\t\tlet { wasmPaths } = args;\n\t\t\tconst ort = self.ort;\n\t\t\tconst localUrl = wasmBlob ? URL.createObjectURL(wasmBlob) : null;\n\t\t\ttry {\n\t\t\t\tif (localUrl) wasmPaths = { 'ort-wasm-simd.wasm': localUrl, 'ort-wasm.wasm': localUrl };\n\t\t\t\tObject.assign(ort.env.wasm, { numThreads: 1, simd: true, wasmPaths });\n\t\t\t\tengine.configure({ runMel: await createRunner(ort, modelBytes), pronBuffer: pronBytes });\n\t\t\t\tonProgress({ stage: 'warmup' });\n\t\t\t\tconst start = Date.now();\n\t\t\t\tawait engine.warmup();\n\t\t\t\tresult = { warmupMs: Date.now() - start };\n\t\t\t} finally {\n\t\t\t\tif (localUrl) URL.revokeObjectURL(localUrl);\n\t\t\t}\n\t\t} else if (method === 'decodeCache') {\n\t\t\tresult = decodeUcBuffer(args.buffer, true);\n\t\t\tself.postMessage({ id, result, transfer: [result] }, [result]);\n\t\t\treturn;\n\t\t} else {\n\t\t\tresult = await engine[method]({ ...args, signal: controller.signal, onProgress });\n\t\t}\n\t\tself.postMessage({ id, result });\n\t} catch (err) {\n\t\tself.postMessage({ id, error: String(err?.message || err) });\n\t} finally {\n\t\tactive.delete(id);\n\t}\n};\n\n\t\t}\n\t};\n\n\tconst __cache = Object.create(null);\n\n\tconst __resolve = (fromId, rel) => {\n\t\tconst parts = fromId.split('/');\n\t\tparts.pop();\n\t\tfor (const seg of rel.split('/')) {\n\t\t\tif (!seg || seg === '.') continue;\n\t\t\tif (seg === '..') {\n\t\t\t\tif (parts.length > 1) parts.pop();\n\t\t\t} else {\n\t\t\t\tparts.push(seg);\n\t\t\t}\n\t\t}\n\t\tlet resolved = parts.join('/');\n\t\tif (!resolved.startsWith('./')) resolved = './' + resolved;\n\t\tif (!Object.prototype.hasOwnProperty.call(__modules, resolved) && !resolved.endsWith('.js')) {\n\t\t\tresolved += '.js';\n\t\t}\n\t\treturn resolved;\n\t};\n\n\tconst __require = (id) => {\n\t\tif (Object.prototype.hasOwnProperty.call(__cache, id)) {\n\t\t\treturn __cache[id].exports;\n\t\t}\n\t\tconst factory = __modules[id];\n\t\tif (!factory) {\n\t\t\tthrow new Error(`[LyricAligner] Module not found: ${id}`);\n\t\t}\n\t\tconst mod = { exports: {} };\n\t\t__cache[id] = mod;\n\t\tfactory((spec) => __require(__resolve(id, spec)), mod, mod.exports);\n\t\treturn mod.exports;\n\t};\n\n\t__require(\"./neri/worker.js\");\n})();\n";
+
+// The orpheus document disallows blob workers. Mount only the plugin's static
+// assets on BetterNCM's loopback server and use a private channel to its host.
+const createHostedWorker = async script => {
+	const base = await betterncm.fs.mountDir('plugins_runtime/lyric-aligner');
+	const url = new URL(String(base).replace(/\/$/, '') + '/worker-host.html');
+	if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname)) {
+		throw new Error('BetterNCM 未返回本机插件地址');
+	}
+	const frame = document.createElement('iframe');
+	frame.hidden = true;
+	frame.src = url.href;
+	const { port1, port2 } = new MessageChannel();
+	const terminate = () => {
+		port1.close();
+		frame.remove();
+	};
+	try {
+		await new Promise((resolve, reject) => {
+			const timeout = setTimeout(() => finish(new Error('本机 Worker 页面加载超时')), 6000);
+			const finish = err => {
+				clearTimeout(timeout);
+				frame.onload = frame.onerror = port1.onmessage = null;
+				document.removeEventListener('securitypolicyviolation', blocked);
+				if (err) reject(err);
+				else resolve();
+			};
+			const blocked = event => {
+				if (event.blockedURI?.startsWith(url.origin)) finish(new Error('本机页面被拒绝：' + event.violatedDirective));
+			};
+			document.addEventListener('securitypolicyviolation', blocked);
+			frame.onerror = () => finish(new Error('无法打开本机 Worker 页面'));
+			frame.onload = () => {
+				try {
+					frame.contentWindow.postMessage({ script }, url.origin, [port2]);
+				} catch (err) { finish(err); }
+			};
+			port1.onmessage = ({ data }) => finish(data.ready ? null : new Error(data.error));
+			document.body.appendChild(frame);
+		});
+		return { port: port1, terminate };
+	} catch (err) {
+		terminate();
+		throw err;
+	}
+};
+
+const startWorker = async (source, wasmPaths, modelBytes, pronBytes, onFailure, wasmBlob, onWarmup) => {
+	if (!workerCode) throw new Error('插件缺少 Worker 脚本');
+	if (typeof Worker !== 'function') throw new Error('当前页面不支持 Web Worker');
+	const runtime = typeof source === 'string' ? source : `importScripts(${JSON.stringify(source.url)});`;
+	const script = new Blob([runtime, '\n;', workerCode], { type: 'text/javascript' });
+	let worker, terminate;
+	const hosted = typeof location !== 'undefined' && location.protocol === 'orpheus:'
+		&& typeof betterncm !== 'undefined' && betterncm?.fs?.mountDir;
+	if (hosted) {
+		({ port: worker, terminate } = await createHostedWorker(script));
+	} else {
+		const url = URL.createObjectURL(script);
+		try {
+			worker = new Worker(url, { name: 'LyricAligner' });
+			terminate = () => worker.terminate();
+		} finally {
+			URL.revokeObjectURL(url);
+		}
+	}
+
+	const pending = new Map();
+	let sequence = 0;
+	let closed = false;
+	let initialized = false;
+	const dispose = (error = new Error('Alignment worker stopped')) => {
+		if (closed) return;
+		closed = true;
+		terminate();
+		for (const request of pending.values()) request.finish(error);
+	};
+	const fail = error => {
+		if (closed) return;
+		dispose(error);
+		if (initialized) onFailure?.(error);
+	};
+	worker.onerror = event => fail(new Error(`Worker 脚本加载失败 (行 ${event.lineno || 0}) ${event.message || ''}`));
+	worker.onmessageerror = () => fail(new Error('Worker 消息解析失败'));
+	worker.onmessage = ({ data: { id, result, error, fatal, progress } }) => {
+		if (fatal) return fail(new Error(fatal));
+		const request = pending.get(id);
+		if (!request) return;
+		if (progress) {
+			request.onProgress?.(progress);
+			return;
+		}
+		request.finish(error ? new Error(error) : null, result);
+	};
+
+	const call = (method, { signal, onProgress, ...args }, transfer = []) => new Promise((resolve, reject) => {
+		if (closed) return reject(new Error('Alignment worker stopped'));
+		if (signal?.aborted) return resolve(method === 'decodeCache' ? null : new Map());
+		const id = ++sequence;
+		const cancel = () => {
+			finish(null, method === 'decodeCache' ? null : new Map());
+			worker.postMessage({ id, method: 'cancel' });
+		};
+		const finish = (err, result) => {
+			pending.delete(id);
+			signal?.removeEventListener?.('abort', cancel);
+			if (err) reject(err);
+			else resolve(result);
+		};
+		pending.set(id, { finish, onProgress });
+		signal?.addEventListener?.('abort', cancel, { once: true });
+		try {
+			worker.postMessage({ id, method, args, transfer }, transfer);
+		} catch (err) {
+			finish(err);
+		}
+	});
+
+	const timeout = setTimeout(() => dispose(new Error('Alignment worker startup timeout')), 30000);
+	try {
+		const { warmupMs } = await call('init', { wasmPaths, modelBytes, pronBytes, wasmBlob, onProgress: onWarmup });
+		initialized = true;
+		return { warmupMs, host: hosted ? 'localhost' : 'direct', call, dispose, isReady: () => !closed };
+	} catch (err) {
+		dispose();
+		throw err;
+	} finally {
+		clearTimeout(timeout);
+	}
+};
+
+module.exports = { startWorker };
 
 		},
 		"./phoneme-predict.js": (require, module, exports) => {
@@ -8035,6 +8653,7 @@ const {
 	interceptApiEnabled,
 	autoBestLyricsEnabled,
 	localOnnxEnabled,
+	cacheAlignEnabled,
 	getOnnxModelVariant,
 	getDefaultOnnxModelUrl,
 	getOnnxPronUrl,
@@ -8315,6 +8934,22 @@ const registerSettingsPanel = () => {
 				}
 			));
 
+			serverGroup.appendChild(makeToggleCard(
+				'开启缓存对齐',
+				'播放歌曲时直接读取网易云预缓存音频，下载完成即一次性生成整首逐字歌词；关闭后改为边播边实时生成。',
+				cacheAlignEnabled(),
+				(checked) => {
+					writeSetting('cache-align-enabled', checked);
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'cacheAlignEnabled',
+						value: Boolean(checked),
+						shouldReloadLyrics: true,
+						config: getPublicConfig(),
+					});
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+				}
+			));
+
 			const onnxCard = document.createElement('div');
 			onnxCard.className = 'hfa-card col';
 			const onnxHead = document.createElement('div');
@@ -8332,6 +8967,44 @@ const registerSettingsPanel = () => {
 			const onnxStatusDesc = document.createElement('div');
 			onnxStatusDesc.className = 'hfa-card-desc';
 			onnxStatusDesc.textContent = '点击「下载 / 加载」自动获取模型与发音词典，也可手动导入本地文件。';
+
+			const runtimeDesc = document.createElement('div');
+			runtimeDesc.className = 'hfa-card-desc';
+			runtimeDesc.style.cssText = 'overflow-wrap:anywhere;user-select:text;';
+			runtimeDesc.setAttribute('role', 'status');
+
+			const analysisRow = document.createElement('div');
+			analysisRow.style.cssText = 'width:100%;min-width:0;';
+			analysisRow.hidden = true;
+			const analysisText = document.createElement('div');
+			analysisText.className = 'hfa-card-desc';
+			analysisText.style.overflowWrap = 'anywhere';
+			const analysisBar = document.createElement('progress');
+			analysisBar.setAttribute('aria-label', '整首音频分析进度');
+			analysisBar.style.cssText = 'display:block;width:100%;height:7px;margin-top:6px;accent-color:var(--hfa-accent,#3b82f6)';
+			analysisRow.append(analysisText, analysisBar);
+			const renderAnalysis = progress => {
+				analysisRow.hidden = !progress;
+				if (!progress) return;
+				const { stage, completed, total, title, elapsedMs } = progress;
+				let text;
+				analysisBar.style.display = stage === 'error' ? 'none' : 'block';
+				analysisBar.removeAttribute('value');
+				if (stage === 'inference') {
+					analysisBar.max = total;
+					analysisBar.value = completed;
+					text = `音频分析 ${Math.floor(completed * 100 / total)}% · ${completed}/${total} 段`;
+				} else if (stage === 'done') {
+					analysisBar.max = 1;
+					analysisBar.value = 1;
+					text = `分析完成 · 已对齐 ${completed}/${total} 行`;
+				} else if (stage === 'error') {
+					text = '分析失败 · ' + progress.message;
+				} else {
+					text = { decode: '正在解码音频', prepare: '正在处理声道与音量', align: '正在对齐歌词' }[stage];
+				}
+				analysisText.textContent = [title, text, (elapsedMs / 1000).toFixed(1) + ' 秒'].filter(Boolean).join(' · ');
+			};
 
 			const variantRow = document.createElement('div');
 			variantRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;flex-wrap:wrap;';
@@ -8443,19 +9116,26 @@ const registerSettingsPanel = () => {
 			);
 
 			onnxActions.append(importModelBtn, importPronBtn, initOnnxBtn, clearOnnxBtn, modelFileInput, pronFileInput);
-			onnxCard.append(onnxHead, onnxStatusDesc, variantRow, onnxActions, weightSourceRow);
+			onnxCard.append(onnxHead, onnxStatusDesc, runtimeDesc, analysisRow, variantRow, onnxActions, weightSourceRow);
 			serverGroup.appendChild(onnxCard);
 
 			subscribeLocalOnnxStatus((st) => {
+				const mode = st.backend === 'worker' ? 'Web Worker · 后台推理'
+					: st.state === 'error' ? '模型推理已停用' : st.state === 'loading' ? '正在启动' : '尚未启动';
+				const warmup = st.backend === 'worker' && Number.isFinite(st.warmupMs) ? ` · 预热完成（${st.warmupMs} ms）` : '';
+				renderAnalysis(st.analysis);
+				runtimeDesc.textContent = '运行模式：' + mode + warmup + (st.workerError ? '。Worker 异常：' + st.workerError : '');
+				initOnnxBtn.disabled = clearOnnxBtn.disabled = st.state === 'loading';
+				initOnnxBtn.textContent = st.workerError ? '重试 Worker' : '下载 / 加载';
 				if (st.state === 'ready') {
 					onnxBadge.className = 'hfa-badge ok';
-					onnxBadge.textContent = '已就绪';
+					onnxBadge.textContent = 'Worker 已就绪';
 				} else if (st.state === 'loading') {
 					onnxBadge.className = 'hfa-badge warn';
 					onnxBadge.textContent = '加载中…';
 				} else if (st.state === 'error') {
 					onnxBadge.className = 'hfa-badge off';
-					onnxBadge.textContent = '未配置';
+					onnxBadge.textContent = '启动失败';
 				} else {
 					onnxBadge.className = 'hfa-badge';
 					onnxBadge.textContent = (st.hasModel && st.hasPron) ? '已导入' : '未加载';
@@ -8468,7 +9148,7 @@ const registerSettingsPanel = () => {
 			const details = document.createElement('details');
 			details.className = 'hfa-details';
 			const summary = document.createElement('summary');
-			summary.textContent = '自定义下载地址（高级）';
+			summary.textContent = '高级设置（自定义下载地址与缓存目录）';
 			const advBody = document.createElement('div');
 			advBody.className = 'hfa-details-body';
 
@@ -8514,7 +9194,26 @@ const registerSettingsPanel = () => {
 			});
 			onnxPronUrlLabel.appendChild(onnxPronUrlInput);
 
-			advBody.append(onnxModelUrlLabel, onnxPronUrlLabel);
+			const ncmCacheDirLabel = document.createElement('label');
+			ncmCacheDirLabel.className = 'hfa-field';
+			ncmCacheDirLabel.textContent = '网易云音频缓存目录（可选，留空自动检测）';
+			const ncmCacheDirInput = document.createElement('input');
+			ncmCacheDirInput.type = 'text';
+			ncmCacheDirInput.className = 'hfa-input';
+			try {
+				ncmCacheDirInput.value = localStorage.getItem('hfa_ncm_cache_dir') || '';
+			} catch (_) {}
+			ncmCacheDirInput.placeholder = '例如 D:\\CloudMusic\\Cache\\Cache';
+			ncmCacheDirInput.addEventListener('change', () => {
+				const val = ncmCacheDirInput.value.trim();
+				try {
+					if (val) localStorage.setItem('hfa_ncm_cache_dir', val);
+					else localStorage.removeItem('hfa_ncm_cache_dir');
+				} catch (_) {}
+			});
+			ncmCacheDirLabel.appendChild(ncmCacheDirInput);
+
+			advBody.append(onnxModelUrlLabel, onnxPronUrlLabel, ncmCacheDirLabel);
 			details.append(summary, advBody);
 			serverGroup.appendChild(details);
 
@@ -8760,5 +9459,5 @@ module.exports = {
 		return mod.exports;
 	};
 
-	__require('./main.js');
+	__require("./main.js");
 })();

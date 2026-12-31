@@ -10,7 +10,7 @@ const { bundleMain } = require('./bundle.cjs');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = path.join(root, 'src');
 const dist = path.join(root, 'dist');
-const files = ['manifest.json', 'main.js', 'preview.webp'];
+const files = ['manifest.json', 'main.js', 'preview.webp', 'worker-host.html'];
 
 function collectJsFiles(dir) {
   const result = [];
@@ -41,7 +41,7 @@ const outMain = path.join(dist, 'main.js');
 fs.writeFileSync(outMain, bundleMain(srcDir), 'utf8');
 execFileSync(process.execPath, ['--check', outMain], { stdio: 'inherit' });
 
-for (const name of ['manifest.json', 'preview.webp']) {
+for (const name of ['manifest.json', 'preview.webp', 'worker-host.html']) {
   const src = path.join(srcDir, name);
   if (!fs.existsSync(src)) {
     throw new Error(`Missing required source file: src/${name}`);
@@ -57,7 +57,7 @@ if (fs.existsSync(pkgPath)) fs.rmSync(pkgPath, { force: true });
 
 try {
   if (process.platform === 'win32') {
-    const ps = `Add-Type -AssemblyName System.IO.Compression; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::Open('${pkgPath.replace(/'/g, "''")}', [System.IO.Compression.ZipArchiveMode]::Create); try { foreach ($n in @('manifest.json','main.js','preview.webp')) { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, (Join-Path '${dist.replace(/'/g, "''")}' $n), $n) } } finally { $z.Dispose() }`;
+    const ps = `Add-Type -AssemblyName System.IO.Compression; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::Open('${pkgPath.replace(/'/g, "''")}', [System.IO.Compression.ZipArchiveMode]::Create); try { foreach ($n in @('manifest.json','main.js','preview.webp','worker-host.html')) { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, (Join-Path '${dist.replace(/'/g, "''")}' $n), $n) } } finally { $z.Dispose() }`;
     execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'inherit' });
   } else {
     execFileSync('zip', ['-9', pkgPath, ...files], { cwd: dist, stdio: 'inherit' });

@@ -10,6 +10,7 @@ const {
 	resampleTo16kMono,
 	computeLogMelWindow,
 } = require('./mel');
+const { audioBuffer, decodeUcBuffer, mixChannels } = require('./audio');
 const { parsePronBin } = require('./pron');
 const { ctcForceAlign } = require('./ctc-align');
 
@@ -35,10 +36,13 @@ const normalizeRms = (pcm16k, targetRms = 0.1, maxGain = 20) => {
 };
 
 const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
+	let backend = null;
 	let melRunner = typeof runMel === 'function' ? runMel : null;
 	let pronDict = pronBuffer ? parsePronBin(pronBuffer) : null;
 
-	const configure = ({ runMel: nextRunner, pronBuffer: nextPron, pronDict: nextDict } = {}) => {
+	const configure = ({ worker = null, runMel: nextRunner, pronBuffer: nextPron, pronDict: nextDict } = {}) => {
+		if (backend && backend !== worker) backend.dispose();
+		backend = worker;
 		if (nextRunner !== undefined) {
 			melRunner = typeof nextRunner === 'function' ? nextRunner : null;
 		}
@@ -49,7 +53,7 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 		}
 	};
 
-	const isReady = () => Boolean(melRunner && pronDict);
+	const isReady = () => backend ? backend.isReady() : Boolean(melRunner && pronDict);
 
 	const runWindow = async (pcm16k, offsetSamples) => {
 		const mel = computeLogMelWindow(pcm16k, offsetSamples, WIN_FRAMES);
@@ -73,9 +77,11 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 		return spans.length ? spans : null;
 	};
 
-	const alignFullAudio = async ({ pcm, pcm16k: preResampled, sampleRate = SR, channels = 1, lines = [], lang = 'zh' }) => {
+	const alignFullAudio = async ({ signal, onProgress, planes, pcm, pcm16k: preResampled, sampleRate = SR, channels = 1, lines = [], lang = 'zh' }) => {
 		if (!isReady() || !Array.isArray(lines) || !lines.length) return new Map();
-		const rawPcm16k = (preResampled && typeof preResampled.length === 'number')
+		if (signal?.aborted) return new Map();
+		onProgress?.({ stage: 'prepare' });
+		const rawPcm16k = planes ? mixChannels(planes, sampleRate) : (preResampled && typeof preResampled.length === 'number')
 			? preResampled
 			: resampleTo16kMono(pcm, sampleRate, channels);
 		if (!rawPcm16k.length) return new Map();
@@ -84,13 +90,21 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 		const totalFrames = Math.max(1, Math.ceil((pcm16k.length / SR) * 50));
 		const stitched = new Float32Array(totalFrames * 128);
 
+		const total = 1 + Math.ceil(Math.max(0, pcm16k.length - WIN_SAMPLES) / HOP_SAMPLES);
+		const reportWindow = completed => onProgress?.({ stage: 'inference', completed, total });
+		reportWindow(0);
 		if (pcm16k.length <= WIN_SAMPLES) {
+			if (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 0));
+			if (signal?.aborted) return new Map();
 			const wOut = await runWindow(pcm16k, 0);
 			stitched.set(wOut.subarray(0, Math.min(wOut.length, stitched.length)));
+			reportWindow(1);
 		} else {
 			let startSample = 0;
 			let windowIdx = 0;
 			while (startSample < pcm16k.length) {
+				if (typeof setTimeout === 'function') await new Promise(resolve => setTimeout(resolve, 0));
+				if (signal?.aborted) return new Map();
 				const wOut = await runWindow(pcm16k, startSample);
 				const baseFrame = Math.floor(startSample / (SR / 50));
 				const skipStart = windowIdx === 0 ? 0 : CROP_FRAMES;
@@ -101,12 +115,14 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 					if (dstF >= totalFrames) break;
 					stitched.set(wOut.subarray(f * 128, (f + 1) * 128), dstF * 128);
 				}
+				reportWindow(windowIdx + 1);
 				if (isLast) break;
 				startSample += HOP_SAMPLES;
 				windowIdx += 1;
 			}
 		}
 
+		onProgress?.({ stage: 'align', total: lines.length });
 		const results = new Map();
 		for (let i = 0; i < lines.length; i += 1) {
 			const line = lines[i];
@@ -133,8 +149,24 @@ const createNeriEngine = ({ runMel = null, pronBuffer = null } = {}) => {
 	return {
 		configure,
 		isReady,
-		alignLinePcm,
-		alignFullAudio,
+		// Exercise the same FFT, mel filters and ONNX session as real audio.
+		async warmup() {
+			const output = await runWindow(new Float32Array(WIN_SAMPLES), 0);
+			if (output.length !== OUT_FRAMES * 128) throw new Error('模型预热输出尺寸异常');
+		},
+		decodeCache: async (bytes, signal) => {
+			if (!backend) return decodeUcBuffer(bytes);
+			const buffer = audioBuffer(bytes, true);
+			return backend.call('decodeCache', { buffer, signal }, [buffer]);
+		},
+		alignLinePcm: args => backend ? backend.call('alignLinePcm', args) : alignLinePcm(args),
+		alignFullAudio: args => {
+			if (!backend) return alignFullAudio(args);
+			// Only the internal decoder hands over ownership. Callers supplying
+			// pcm16k or streaming samples may still need them after cancellation.
+			const transfer = args.planes ? [...new Set(args.planes.map(p => p.buffer))] : [];
+			return backend.call('alignFullAudio', args, transfer);
+		},
 	};
 };
 

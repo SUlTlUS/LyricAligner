@@ -21,6 +21,7 @@ const {
 	autoBestLyricsEnabled,
 	enSyllablesEnabled,
 	localOnnxEnabled,
+	cacheAlignEnabled,
 	getPriorityOrder,
 	emitLyricAlignerEvent,
 } = require('./config');
@@ -56,9 +57,246 @@ const { fetchQqQrcLyrics } = require('./sources/qq');
 const { resolveBestWordLyric } = require('./sources/best-match');
 const { watchPlayback } = require('./playback-watcher');
 const { defaultNeriEngine } = require('./neri/engine');
-const { decodeAudioTo16kMono } = require('./neri/browser-loader');
+const { decodeUcBuffer, audioBuffer } = require('./neri/audio');
+const { decodeAudioChannels, setAnalysisProgress } = require('./neri/browser-loader');
 
 const skippedWordLyricSongs = new Set();
+
+const readLocalBinaryFile = async (filePath, { signal, fs } = {}) => {
+	if (!filePath || signal?.aborted) return null;
+	const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+	if (fsApi && typeof fsApi.readFileBinary === 'function') {
+		try {
+			const data = await fsApi.readFileBinary(filePath);
+			if (data && !signal?.aborted) return data;
+		} catch (_) {}
+	}
+	if (fsApi && typeof fsApi.mountFile === 'function' && typeof fetch === 'function') {
+		try {
+			const url = await fsApi.mountFile(filePath);
+			if (url && !signal?.aborted) {
+				const resp = await fetch(url, signal ? { signal } : undefined);
+				if (resp?.ok) return await resp.arrayBuffer();
+			}
+		} catch (_) {}
+	}
+	if (fsApi && typeof fsApi.readFile === 'function') {
+		try {
+			const data = await fsApi.readFile(filePath);
+			if (data && !signal?.aborted) {
+				if (typeof data.arrayBuffer === 'function') return await data.arrayBuffer();
+				if (data instanceof ArrayBuffer || (typeof data.byteLength === 'number' && typeof data.slice === 'function' && !data.buffer)) {
+					return data;
+				}
+				if (data.buffer && typeof data.buffer.slice === 'function') {
+					return audioBuffer(data, true);
+				}
+			}
+		} catch (_) {}
+	}
+	if (typeof fetch === 'function' && !signal?.aborted) {
+		try {
+			const fileUrl = 'file:///' + String(filePath).replace(/\\/g, '/').replace(/^\/+/, '');
+			const resp = await fetch(fileUrl, signal ? { signal } : undefined);
+			if (resp?.ok) return await resp.arrayBuffer();
+		} catch (_) {}
+	}
+	return null;
+};
+
+let cachedUserNcmCacheDirs = null;
+const SYSTEM_USER_DIRS = new Set(['all users', 'default', 'default user', 'public', 'desktop.ini']);
+
+const getNcmCacheDirs = async ({ fs } = {}) => {
+	const dirs = [];
+	try {
+		const custom = typeof localStorage !== 'undefined' ? localStorage.getItem('hfa_ncm_cache_dir') : '';
+		if (custom && String(custom).trim()) dirs.push(String(custom).trim().replace(/[\\/]+$/, ''));
+	} catch (_) {}
+	try {
+		if (typeof betterncm !== 'undefined' && typeof betterncm?.ncm?.getCachePath === 'function') {
+			const p = String((await betterncm.ncm.getCachePath()) || '').trim().replace(/[\\/]+$/, '');
+			if (p) {
+				dirs.push(p);
+				if (!/[\\/]Cache[\\/]Cache$/i.test(p)) dirs.push(p + '\\Cache');
+			}
+		}
+	} catch (_) {}
+	try {
+		const localAppData = (typeof process !== 'undefined' && process?.env?.LOCALAPPDATA)
+			|| (typeof globalThis !== 'undefined' && globalThis?.process?.env?.LOCALAPPDATA);
+		if (localAppData) {
+			dirs.push(String(localAppData).replace(/[\\/]+$/, '') + '\\Netease\\CloudMusic\\Cache\\Cache');
+		}
+	} catch (_) {}
+	try {
+		if (typeof betterncm !== 'undefined' && typeof betterncm?.app?.getDataPath === 'function') {
+			const dataPath = String((await betterncm.app.getDataPath()) || '').trim();
+			const m = dataPath.match(/^([A-Za-z]:[\\/]Users[\\/][^\\/]+)/i);
+			if (m) {
+				dirs.push(m[1] + '\\AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache');
+			}
+		}
+	} catch (_) {}
+	if (dirs.length === 0) {
+		if (!fs && Array.isArray(cachedUserNcmCacheDirs) && cachedUserNcmCacheDirs.length > 0) {
+			dirs.push(...cachedUserNcmCacheDirs);
+		} else {
+			try {
+				const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+				if (fsApi && typeof fsApi.readDir === 'function') {
+					const userEntries = await fsApi.readDir('C:\\Users');
+					if (Array.isArray(userEntries) && userEntries.length > 0) {
+						const discovered = [];
+						for (const rawEntry of userEntries) {
+							const entry = String(rawEntry || '').trim();
+							if (!entry) continue;
+							const base = (entry.split(/[\\/]/).pop() || '').toLowerCase();
+							if (!base || SYSTEM_USER_DIRS.has(base)) continue;
+							const userDir = /[\\/]/.test(entry) ? entry.replace(/[\\/]+$/, '') : `C:\\Users\\${entry}`;
+							const candidate = `${userDir}\\AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache`;
+							if (typeof fsApi.exists === 'function') {
+								try {
+									if (await fsApi.exists(candidate)) discovered.push(candidate);
+								} catch (_) {}
+							} else {
+								discovered.push(candidate);
+							}
+						}
+						if (discovered.length > 0) {
+							if (!fs) cachedUserNcmCacheDirs = discovered;
+							dirs.push(...discovered);
+						}
+					}
+				}
+			} catch (_) {}
+		}
+	}
+	return Array.from(new Set(dirs));
+};
+
+const parseNcmIdxComplete = (text) => {
+	if (!text) return null;
+	try {
+		const parsed = JSON.parse(String(text));
+		if (!parsed || typeof parsed !== 'object') return null;
+		if (parsed.t === true) return true;
+		const size = Number(parsed.size);
+		if (size > 0 && Array.isArray(parsed.zone)) {
+			const target = `0 ${size - 1}`;
+			if (parsed.zone.some((z) => String(z ?? '').trim() === target)) return true;
+		}
+		return false;
+	} catch (_) {
+		return null;
+	}
+};
+
+// Index filenames only. Completion is volatile and must be read on each poll.
+const directoryIndexes = new WeakMap();
+const INDEX_TTL = 30000;
+const DISCOVERY_TTL = 3000;
+
+const indexCacheDirectory = async (fsApi, dir) => {
+	const entries = await fsApi.readDir(dir);
+	const songs = new Map();
+	const sidecars = new Map();
+	const root = dir.replace(/[\\/]+$/, '') + '\\';
+	if (!Array.isArray(entries)) return songs;
+	for (let i = 0; i < entries.length; i++) {
+		if (i && i % 2048 === 0 && typeof setTimeout === 'function') {
+			await new Promise(resolve => setTimeout(resolve, 0));
+		}
+		const raw = String(entries[i] || '');
+		const start = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\')) + 1;
+		const base = raw.slice(start);
+		const dash = base.indexOf('-');
+		if (dash < 1) continue;
+		const path = start ? raw : root + raw;
+		if (/\.idx$/i.test(base)) {
+			sidecars.set(base.toLowerCase(), path);
+			continue;
+		}
+		const isUc = /\.uc!?$/i.test(base);
+		if (!isUc && !AUDIO_EXT_PATTERN.test(base)) continue;
+		const id = base.slice(0, dash);
+		if (!songs.has(id)) songs.set(id, []);
+		songs.get(id).push({ path, isUc, partial: base.endsWith('!'),
+			idx: isUc ? base.replace(/\.uc!?$/i, '.idx').toLowerCase() : '' });
+	}
+	for (const candidates of songs.values()) {
+		for (const file of candidates) file.idx = sidecars.get(file.idx);
+		candidates.sort((a, b) => Number(a.partial) - Number(b.partial));
+	}
+	return songs;
+};
+
+const lookupCacheFiles = async (fsApi, dir, id) => {
+	let dirs = directoryIndexes.get(fsApi);
+	if (!dirs) directoryIndexes.set(fsApi, dirs = new Map());
+	const key = dir.toLowerCase();
+	let entry = dirs.get(key);
+	if (entry?.songs) {
+		const files = entry.songs.get(id);
+		const stable = files?.some(file => !file.partial && (!file.isUc || file.idx));
+		if (Date.now() - entry.time >= (stable ? INDEX_TTL : DISCOVERY_TTL)) entry = null;
+	}
+	if (!entry) {
+		if (dirs.size >= 8) dirs.delete(dirs.keys().next().value);
+		entry = { pending: indexCacheDirectory(fsApi, dir) };
+		dirs.set(key, entry);
+	}
+	try {
+		if (!entry.songs) {
+			entry.songs = await entry.pending;
+			entry.time = Date.now();
+		}
+		return entry.songs.get(id) || [];
+	} catch (error) {
+		if (dirs.get(key) === entry) dirs.delete(key);
+		throw error;
+	}
+};
+
+const findNcmCacheAudioFile = async (songId, { fs } = {}) => {
+	const id = String(songId ?? '').trim();
+	if (!id) return null;
+	const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+	if (!fsApi || typeof fsApi.readDir !== 'function') return null;
+	const dirs = await getNcmCacheDirs({ fs });
+	let incomplete = null;
+	for (const dir of dirs) {
+		try {
+			const files = await lookupCacheFiles(fsApi, dir, id);
+			for (const { path, isUc, partial, idx } of files) {
+				let complete = !partial;
+				if (idx && typeof fsApi.readFileText === 'function') {
+					try {
+						complete = parseNcmIdxComplete(await fsApi.readFileText(idx)) ?? complete;
+					} catch (_) {}
+				}
+				if (complete) return { path, isUc, complete };
+				if (!incomplete) incomplete = { path, isUc, complete };
+			}
+		} catch (_) {}
+	}
+	return incomplete;
+};
+
+const readOnlineCachedAudioBytes = async (songId, { signal, fs, requireComplete = false } = {}) => {
+	if (signal?.aborted) return null;
+	const found = await findNcmCacheAudioFile(songId, { fs });
+	if (!found || (requireComplete && !found.complete) || signal?.aborted) return null;
+	const rawBytes = await readLocalBinaryFile(found.path, { signal, fs });
+	if (signal?.aborted) return null;
+	if (!rawBytes?.byteLength) {
+		// A .uc! file may have been renamed or evicted since the last scan.
+		const api = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
+		directoryIndexes.delete(api);
+		return null;
+	}
+	return found.isUc ? defaultNeriEngine.decodeCache(rawBytes, signal) : rawBytes;
+};
 const notifyExternalWordLyrics = (songId, _sourceName = '') => {
 	const id = String(songId ?? '').trim();
 	if (!id) return;
@@ -76,8 +314,11 @@ const notifyExternalWordLyrics = (songId, _sourceName = '') => {
 	runtimeState.stopStream();
 };
 
+let analysisSequence = 0;
 const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signal, onUpdate, _fromIntercept = false } = {}) => {
 	if (signal?.aborted) return null;
+	const sequence = ++analysisSequence;
+	setAnalysisProgress(null);
 	if (!isEnabled()) {
 		runtimeState.stopStream();
 		return null;
@@ -411,6 +652,23 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 	};
 	if (!jobs.length) return null;
 	const key = timingKey(songId, fingerprint + JSON.stringify(jobs.map(j => j.length)) + enSylTag);
+	const predictMissingLines = () => {
+		if (alignedByIndex.size < jobs.length && predictEnabled()) {
+			for (const job of jobs) {
+				if (!alignedByIndex.has(job.idx) && !reusedByIndex.has(job.idx) && !legacyByIndex.has(job.idx)) {
+					const predictLen = job.isLastLine
+						? Math.min(job.length, Math.max(4000, Math.round(job.text.length * 450)))
+						: job.length;
+					const predicted = predictLineAlignment(job.text, job.start, predictLen, {
+						lang: songLang,
+						romanLyric: job.romanLyric,
+						msPerWeight: localTempos.get(job.idx) ?? songMsPerWeight,
+					});
+					if (predicted.length) predictedByIndex.set(job.idx, predicted);
+				}
+			}
+		}
+	};
 	if (online) {
 		const cache = loadTimings(key);
 		for (const job of jobs) {
@@ -427,21 +685,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 			}
 			legacyKeys.push(...legacy.keys);
 		}
-		if (alignedByIndex.size < jobs.length && predictEnabled()) {
-			for (const job of jobs) {
-				if (!alignedByIndex.has(job.idx) && !reusedByIndex.has(job.idx) && !legacyByIndex.has(job.idx)) {
-					const predictLen = job.isLastLine
-						? Math.min(job.length, Math.max(4000, Math.round(job.text.length * 450)))
-						: job.length;
-					const predicted = predictLineAlignment(job.text, job.start, predictLen, {
-						lang: songLang,
-						romanLyric: job.romanLyric,
-						msPerWeight: localTempos.get(job.idx) ?? songMsPerWeight,
-					});
-					if (predicted.length) predictedByIndex.set(job.idx, predicted);
-				}
-			}
-		}
+		predictMissingLines();
 		emitProgress(true);
 		if (alignedByIndex.size === jobs.length) {
 			showStatus('已从缓存载入 ' + jobs.length + ' 行');
@@ -449,9 +693,140 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		}
 	}
 
+	const analyzeAudio = async rawBytes => {
+		const start = Date.now();
+		const title = songName || String(audioPath || '').split(/[\\/]/).pop() || songIdStr;
+		const clear = () => {
+			if (sequence === analysisSequence) setAnalysisProgress(null);
+		};
+		const onProgress = progress => {
+			if (sequence !== analysisSequence || signal?.aborted) return;
+			setAnalysisProgress({ ...progress, title, elapsedMs: Date.now() - start });
+		};
+		signal?.addEventListener?.('abort', clear, { once: true });
+		try {
+			onProgress({ stage: 'decode' });
+			const decoded = await decodeAudioChannels(rawBytes, true);
+			if (signal?.aborted) return new Map();
+			const results = await defaultNeriEngine.alignFullAudio({
+				signal, onProgress, ...decoded, lang: songLang,
+				lines: jobs.map(job => ({ time: job.start, duration: job.length, originalLyric: job.text })),
+			});
+			onProgress({ stage: 'done', completed: results.size, total: jobs.length });
+			return results;
+		} catch (err) {
+			onProgress({ stage: 'error', message: String(err?.message || err) });
+			throw err;
+		} finally {
+			signal?.removeEventListener?.('abort', clear);
+		}
+	};
+
 	const isLocalOnnxReady = () => localOnnxEnabled() && defaultNeriEngine.isReady();
 
 	if (online) {
+		const tryOnlinePreCacheAlign = async (requireComplete = true) => {
+			if (!cacheAlignEnabled() || !isLocalOnnxReady() || signal?.aborted) return null;
+			try {
+				const rawBytes = await readOnlineCachedAudioBytes(songId, { signal, requireComplete });
+				if (signal?.aborted || !rawBytes) return null;
+				showStatus('正在读取预缓存音频整首对齐…');
+				const results = await analyzeAudio(rawBytes);
+				if (signal?.aborted) return null;
+				let alignedFromCache = 0;
+				for (let jIdx = 0; jIdx < jobs.length; jIdx += 1) {
+					const spans = results.get(jIdx);
+					if (!Array.isArray(spans) || !spans.length) continue;
+					const job = jobs[jIdx];
+					alignedByIndex.set(job.idx, spans);
+					applyChorusTemplate(job, spans);
+					newlyAlignedCount += 1;
+					alignedFromCache += 1;
+				}
+				if (alignedFromCache > 0) {
+					const lineTexts = {};
+					for (const [lIdx, lJob] of jobsByIndex.entries()) {
+						if (alignedByIndex.has(lIdx)) lineTexts[lIdx] = lJob.text;
+					}
+					saveTimings(key, alignedByIndex, legacyKeys, {
+						songId: String(songId || ''),
+						songName,
+						artist,
+						mode: 'online',
+						lang: songLang,
+						totalLines: jobs.length,
+						lineTexts,
+					});
+					const finalYrc = buildHubertFaYrc(lines, alignedByIndex);
+					if (finalYrc) {
+						setSongYrcCache(cacheKey, finalYrc);
+						const payload = { yrc: { lyric: finalYrc }, source: { name: 'LyricAligner(端侧)', externalAligner: true } };
+						return { payload, finalYrc };
+					}
+				}
+			} catch (err) {
+				console.debug('[LyricAligner] Online pre-cache full-audio align failed, falling back to stream:', err);
+			}
+			return null;
+		};
+
+		const immediatePreCache = await tryOnlinePreCacheAlign(true);
+		if (immediatePreCache) {
+			if (immediatePreCache.finalYrc !== lastEmittedYrc) {
+				emitUpdate(immediatePreCache.payload);
+			}
+			showStatus('端侧预缓存对齐完成 ' + alignedByIndex.size + ' / ' + jobs.length + ' 行');
+			return immediatePreCache.payload;
+		}
+
+		// Background pre-cache poller: align full song once NCM finishes downloading the .uc/.idx pre-cache
+		const scheduleFn = (typeof window !== 'undefined' && typeof window.setTimeout === 'function')
+			? window.setTimeout.bind(window)
+			: (typeof setTimeout === 'function' ? setTimeout : null);
+		const clearFn = (typeof window !== 'undefined' && typeof window.clearTimeout === 'function')
+			? window.clearTimeout.bind(window)
+			: (typeof clearTimeout === 'function' ? clearTimeout : null);
+		if (scheduleFn && cacheAlignEnabled()) {
+			let pollTimer = null;
+			let pollAttempts = 0;
+			let pollStopped = false;
+			const stopPoller = () => {
+				pollStopped = true;
+				if (pollTimer !== null && clearFn) {
+					clearFn(pollTimer);
+					pollTimer = null;
+				}
+			};
+			if (signal && typeof signal.addEventListener === 'function') {
+				signal.addEventListener('abort', stopPoller, { once: true });
+			}
+			const tickPoll = async () => {
+				pollTimer = null;
+				if (pollStopped || signal?.aborted || !cacheAlignEnabled() || alignedByIndex.size === jobs.length) {
+					stopPoller();
+					return;
+				}
+				pollAttempts += 1;
+				const done = await tryOnlinePreCacheAlign(true);
+				if (pollStopped || signal?.aborted) {
+					stopPoller();
+					return;
+				}
+				if (done) {
+					stopPoller();
+					emitProgress(true);
+					showStatus('端侧预缓存对齐完成 ' + alignedByIndex.size + ' / ' + jobs.length + ' 行');
+					runtimeState.stopStream();
+					return;
+				}
+				if (pollAttempts < 20) {
+					pollTimer = scheduleFn(tickPoll, 1500);
+				} else {
+					stopPoller();
+				}
+			};
+			pollTimer = scheduleFn(tickPoll, 1500);
+		}
 		jobs.sort((a, b) => a.start - b.start);
 		const watcher = watchPlayback({
 			songId,
@@ -533,7 +908,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		return null;
 	}
 
-	if (isLocalOnnxReady() && audioPath) {
+	if (audioPath) {
 		const localBaseName = String(audioPath).split(/[\\/]/).pop() || '本地歌曲';
 		const localCacheId = songIdStr || ('local-' + localBaseName);
 		const localKey = timingKey(localCacheId, audioPath + '::' + fingerprint + JSON.stringify(jobs.map((j) => j.length)) + enSylTag);
@@ -559,29 +934,16 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 				}
 			}
 		}
+		if (!isLocalOnnxReady()) {
+			predictMissingLines();
+			emitProgress(true);
+			return null;
+		}
 		try {
-			let rawBytes = null;
-			if (typeof betterncm !== 'undefined' && typeof betterncm?.fs?.readFileBinary === 'function') {
-				rawBytes = await betterncm.fs.readFileBinary(audioPath);
-			} else if (typeof fetch === 'function') {
-				const fileUrl = 'file:///' + String(audioPath).replace(/\\/g, '/').replace(/^\/+/, '');
-				const resp = await fetch(fileUrl, signal ? { signal } : undefined);
-				if (resp?.ok) rawBytes = await resp.arrayBuffer();
-			}
+			const rawBytes = await readLocalBinaryFile(audioPath, { signal });
 			if (signal?.aborted) return null;
 			if (rawBytes) {
-				const pcm16k = await decodeAudioTo16kMono(rawBytes);
-				if (signal?.aborted) return null;
-				const localLines = jobs.map((j) => ({
-					time: j.start,
-					duration: j.length,
-					originalLyric: j.text,
-				}));
-				const results = await defaultNeriEngine.alignFullAudio({
-					pcm16k,
-					lines: localLines,
-					lang: songLang,
-				});
+				const results = await analyzeAudio(rawBytes);
 				if (signal?.aborted) return null;
 				for (let jIdx = 0; jIdx < jobs.length; jIdx += 1) {
 					const spans = results.get(jIdx);
@@ -629,4 +991,7 @@ module.exports = {
 	skippedWordLyricSongs,
 	notifyExternalWordLyrics,
 	alignLyrics,
+	decodeUcBuffer,
+	findNcmCacheAudioFile,
+	readOnlineCachedAudioBytes,
 };

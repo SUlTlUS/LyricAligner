@@ -7,7 +7,7 @@ const { bundleMain } = require('../scripts/bundle.cjs');
 
 const MAIN_BUNDLE = bundleMain();
 
-function createHarness(initialStorage = {}) {
+function createHarness(initialStorage = {}, environment = {}) {
 	const storage = Object.create({
 		getItem(k) { return this[k] ?? null; },
 		setItem(k, v) { this[k] = v; },
@@ -35,6 +35,7 @@ function createHarness(initialStorage = {}) {
 	};
 	const window = { setTimeout() {}, clearTimeout() {} };
 	vm.runInNewContext(MAIN_BUNDLE, {
+		...environment,
 		window,
 		channel,
 		localStorage: storage,
@@ -55,7 +56,7 @@ function createHarness(initialStorage = {}) {
 			throw new Error(`unexpected fetch: ${url}`);
 		},
 	});
-	return { api: window.rnpLyricAlignerBridge, storage, callbacks, fetchCalls };
+	return { api: window.rnpLyricAlignerBridge, storage, callbacks, fetchCalls, window, state };
 }
 
 test('neri computeLogMelWindow produces finite [80, 2000] mel with sine > silence energy', () => {
@@ -225,6 +226,97 @@ function buildMinimalPronBin() {
 	return Buffer.concat(parts);
 }
 
+// Run the bundled worker script in a separate VM with the test's mock ORT.
+function workerEnvironment(window, base = URL) {
+	const scripts = new Map();
+	return {
+		setTimeout, clearTimeout,
+		URL: class extends base {
+			static createObjectURL(blob) {
+				if (blob.type !== 'text/javascript') return base.createObjectURL(blob);
+				const url = super.createObjectURL(blob);
+				scripts.set(url, blob);
+				return url;
+			}
+			static revokeObjectURL(url) {
+				scripts.delete(url);
+				super.revokeObjectURL(url);
+			}
+		},
+		Worker: class {
+			constructor(url) {
+				const self = this.scope = { postMessage: data => this.onmessage({ data }) };
+				this.ready = scripts.get(url).text().then(code => {
+					self.self = self;
+					self.AbortController = AbortController;
+					self.URL = URL;
+					self.importScripts = () => { self.ort = window.ort; };
+					vm.runInNewContext(code, self);
+				});
+			}
+			postMessage(data) {
+				this.ready.then(() => this.scope.onmessage({ data })).catch(err => this.onerror(err));
+			}
+			terminate() {}
+		},
+	};
+}
+
+test('worker startup retries once, preserves weights and predictions, and supports manual recovery', async () => {
+	let attempts = 0;
+	let mainSessions = 0;
+	const environment = workerEnvironment({ ort: {
+		env: { wasm: {} }, Tensor: class {},
+		InferenceSession: { async create() {
+			return { async run() { return { output: { data: new Float32Array(1000 * 128) } }; } };
+		} },
+	} });
+	const h = createHarness({ 'hubertfa-lyrics-local-onnx-enabled': 'true' }, {
+		...environment,
+		Worker: class extends environment.Worker {
+			constructor(url) {
+				attempts++;
+				if (attempts <= 3) throw new Error('Worker host offline');
+				super(url);
+			}
+		},
+	});
+	h.window.ort = { env: { wasm: {} }, InferenceSession: { create() { mainSessions++; } } };
+	const { neri } = h.api;
+	const weights = new Uint8Array(512 * 1024);
+	weights[0] = 8;
+	await neri.importLocalOnnxAsset('model', weights.buffer);
+	// Importing the last required asset automatically starts initialization.
+	await neri.importLocalOnnxAsset('pron', buildMinimalPronBin());
+	assert.equal(attempts, 2);
+	assert.equal(mainSessions, 0);
+	assert.equal(neri.defaultNeriEngine.isReady(), false);
+	const status = await neri.refreshLocalOnnxCacheStatus();
+	assert.equal(status.backend, 'none');
+	assert.equal(status.state, 'error');
+	assert.equal(status.workerError, 'Worker host offline');
+	assert.equal(status.hasModel, true);
+	for (const type of ['online', 'local']) {
+		h.state.playing.trackFileType = type;
+		h.state.playing.curPlaying = { localTrack: { filename: 'test.mp3' } };
+		const updates = [];
+		const controller = new AbortController();
+		await h.api.alignLyrics({
+			songId: '777', signal: controller.signal,
+			lines: [{ time: 1000, duration: 2000, originalLyric: '你好世界' }],
+			onUpdate: payload => updates.push(payload),
+		});
+		controller.abort();
+		assert.ok(updates.some(p => p.source.predicted && p.yrc.lyric), type);
+	}
+	assert.equal(await neri.initLocalOnnxEngine(), true);
+	assert.equal(attempts, 4);
+	assert.equal(mainSessions, 0);
+	assert.equal(neri.getLocalOnnxStatus().backend, 'worker');
+	assert.equal(neri.getLocalOnnxStatus().workerError, '');
+	assert.deepEqual(h.fetchCalls, []);
+});
+
 test('browser-loader initLocalOnnxEngine configures ORT WASM session and clearLocalOnnxCache resets', async () => {
 	const createdProviders = [];
 	let sessionRunCount = 0;
@@ -275,6 +367,7 @@ test('browser-loader initLocalOnnxEngine configures ORT WASM session and clearLo
 		},
 	};
 	vm.runInNewContext(MAIN_BUNDLE, {
+		...workerEnvironment(window),
 		window,
 		localStorage: storage,
 		console,
@@ -293,10 +386,16 @@ test('browser-loader initLocalOnnxEngine configures ORT WASM session and clearLo
 	const ok = await neri.initLocalOnnxEngine();
 	assert.equal(ok, true);
 	assert.deepEqual(createdProviders, ['wasm']);
+	assert.equal(sessionRunCount, 1, 'warmup must finish before readiness');
+	assert.ok(neri.getLocalOnnxStatus().warmupMs >= 0);
 	assert.equal(window.ort.env.wasm.numThreads, 1);
 	assert.equal(window.ort.env.wasm.simd, true);
 	assert.equal(neri.defaultNeriEngine.isReady(), true);
 	assert.equal(neri.getLocalOnnxStatus().state, 'ready');
+	assert.equal(neri.getLocalOnnxStatus().backend, 'worker');
+	assert.equal(neri.getLocalOnnxStatus().workerError, '');
+	await neri.refreshLocalOnnxCacheStatus();
+	assert.equal(neri.getLocalOnnxStatus().backend, 'worker');
 
 	const spans = await neri.defaultNeriEngine.alignLinePcm({
 		pcm: new Float32Array(16000),
@@ -307,13 +406,15 @@ test('browser-loader initLocalOnnxEngine configures ORT WASM session and clearLo
 		text: '你',
 		lang: 'zh',
 	});
-	assert.equal(sessionRunCount, 1);
+	assert.equal(sessionRunCount, 2, 'one warmup and one actual line');
 	assert.ok(spans && spans.length === 1);
 	assert.equal(spans[0].start_ms, 100);
 
 	await neri.clearLocalOnnxCache();
 	assert.equal(neri.defaultNeriEngine.isReady(), false);
 	assert.equal(neri.getLocalOnnxStatus().state, 'idle');
+	assert.equal(neri.getLocalOnnxStatus().backend, 'none');
+	assert.equal(neri.getLocalOnnxStatus().workerError, '');
 });
 
 test('neri alignFullAudio stitches multiple 20s windows cleanly', async () => {
@@ -377,13 +478,13 @@ test('browser-loader tries China mirrors before direct GitHub and skips 502/HTML
 		},
 	};
 	vm.runInNewContext(MAIN_BUNDLE, {
+		...workerEnvironment(window),
 		window,
 		localStorage: storage,
 		console,
 		Blob,
 		Event,
 		AbortController,
-		URL,
 		document: { dispatchEvent() {}, getElementById() { return null; } },
 		fetch: async () => { throw new Error('unexpected global fetch'); },
 	});
@@ -455,13 +556,13 @@ test('browser-loader downloads int8 by default and switches to fp32 independentl
 		},
 	};
 	vm.runInNewContext(MAIN_BUNDLE, {
+		...workerEnvironment(window),
 		window,
 		localStorage: storage,
 		console,
 		Blob,
 		Event,
 		AbortController,
-		URL,
 		document: { dispatchEvent() {}, getElementById() { return null; } },
 		fetch: async () => { throw new Error('unexpected global fetch'); },
 	});
@@ -532,7 +633,7 @@ test('browser-loader caches ort.min.js and ort-wasm-simd.wasm for offline reload
 		Event,
 		AbortController,
 		TextDecoder,
-		URL: fakeURL,
+		...workerEnvironment(window, fakeURL),
 		document: { dispatchEvent() {}, getElementById() { return null; } },
 		fetch: async () => { throw new Error('unexpected global fetch'); },
 	});
@@ -590,7 +691,7 @@ test('browser-loader rejects JSON error bodies and auto-clears corrupted cached 
 			InferenceSession: {
 				async create() {
 					createAttempt += 1;
-					if (createAttempt === 1) {
+					if (createAttempt <= 2) {
 						throw new Error('Protobuf parsing failed');
 					}
 					return { inputNames: ['mel'], outputNames: ['output'], async run() { return { output: { data: new Float32Array(1000 * 128) } }; } };
@@ -599,13 +700,13 @@ test('browser-loader rejects JSON error bodies and auto-clears corrupted cached 
 		},
 	};
 	vm.runInNewContext(MAIN_BUNDLE, {
+		...workerEnvironment(window),
 		window,
 		localStorage: storage,
 		console,
 		Blob,
 		Event,
 		AbortController,
-		URL,
 		document: { dispatchEvent() {}, getElementById() { return null; } },
 		fetch: async () => { throw new Error('unexpected global fetch'); },
 	});
@@ -680,4 +781,522 @@ test('first playing song dynamically switches to on-device alignment once model 
 	const realUpdate = updates.find((u) => !u.source?.predicted);
 	assert.ok(realUpdate, 'expected real alignment update after late model readiness');
 	assert.ok(realUpdate.yrc.lyric.includes('(1000,300,0)你(1300,700,0)好'));
+});
+
+test('decodeUcBuffer and readOnlineCachedAudioBytes read and XOR-decrypt NCM .uc cache', async () => {
+	const { decodeUcBuffer, findNcmCacheAudioFile, readOnlineCachedAudioBytes } = require('../src/aligner');
+	const plain = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00]); // "ID3\x03\x00"
+	const encrypted = new Uint8Array(plain.length);
+	for (let i = 0; i < plain.length; i += 1) encrypted[i] = plain[i] ^ 0xa3;
+
+	const decrypted = new Uint8Array(decodeUcBuffer(encrypted));
+	assert.deepEqual(Array.from(decrypted), Array.from(plain));
+
+	const prevLocalStorage = global.localStorage;
+	global.localStorage = {
+		getItem: (k) => (k === 'hfa_ncm_cache_dir' ? 'C:\\NcmCache' : null),
+	};
+	try {
+		const fakeFs = {
+			readDir: async () => ['99999-320-abc.uc!', '99999-320-abc.uc', '11111-128-xyz.uc'],
+			readFileBinary: async (p) => {
+				assert.equal(p, 'C:\\NcmCache\\99999-320-abc.uc');
+				return encrypted.buffer;
+			},
+		};
+		const found = await findNcmCacheAudioFile(99999, { fs: fakeFs });
+		assert.deepEqual(found, { path: 'C:\\NcmCache\\99999-320-abc.uc', isUc: true, complete: true });
+
+		const bytes = await readOnlineCachedAudioBytes(99999, { fs: fakeFs });
+		assert.deepEqual(Array.from(new Uint8Array(bytes)), Array.from(plain));
+	} finally {
+		global.localStorage = prevLocalStorage;
+	}
+});
+
+test('cacheAlignEnabled toggles online .uc cache full-audio alignment', async () => {
+	const loadWithCacheFs = (initialStorage = {}) => {
+		const storage = Object.create({
+			getItem(k) { return this[k] ?? null; },
+			setItem(k, v) { this[k] = v; },
+			removeItem(k) { delete this[k]; },
+		});
+		storage['hubertfa-lyrics-amll-enabled'] = 'false';
+		storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+		storage['hubertfa-lyrics-local-onnx-enabled'] = 'true';
+		storage['hfa_ncm_cache_dir'] = 'C:\\NcmCache';
+		Object.assign(storage, initialStorage);
+
+		const callbacks = new Map();
+		const state = { playing: { trackFileType: 'online', resourceTrackId: 888 } };
+		const store = { getState: () => state, subscribe() {} };
+		const channel = {
+			call() {},
+			registerCall: {
+				__rnpMultiplexer: {
+					addListener(name, cb) { callbacks.set(name, cb); },
+					removeListener(name) { callbacks.delete(name); },
+				},
+			},
+		};
+		let readDirCalls = 0;
+		let readBinaryCalls = 0;
+		const plain = new Uint8Array(64);
+		const encrypted = new Uint8Array(plain.length);
+		for (let i = 0; i < plain.length; i += 1) encrypted[i] = plain[i] ^ 0xa3;
+
+		const window = { setTimeout() {}, clearTimeout() {} };
+		vm.runInNewContext(MAIN_BUNDLE, {
+			window,
+			channel,
+			localStorage: storage,
+			console,
+			Blob,
+			Event,
+			AbortController,
+			performance: { now: () => 0 },
+			document: {
+				dispatchEvent() {},
+				getElementById: () => ({
+					_reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } },
+				}),
+			},
+			betterncm: {
+				fs: {
+					readFileText: () => 'test-key',
+					readDir: async () => {
+						readDirCalls += 1;
+						return ['888-320-abc.uc'];
+					},
+					readFileBinary: async () => {
+						readBinaryCalls += 1;
+						return encrypted.buffer;
+					},
+				},
+			},
+			AudioContext: class {
+				async decodeAudioData() {
+					return { sampleRate: 16000, numberOfChannels: 1, length: 16000, getChannelData: () => new Float32Array(16000) };
+				}
+				async close() {}
+			},
+			fetch: async () => { throw new Error('unexpected fetch'); },
+		});
+		return {
+			api: window.rnpLyricAlignerBridge,
+			callbacks,
+			getCounts: () => ({ readDirCalls, readBinaryCalls }),
+		};
+	};
+
+	const lines = [
+		{ time: 1000, duration: 2000, originalLyric: '测试' },
+		{ time: 4000, duration: 2000, originalLyric: '歌词' },
+	];
+
+	// Default is true
+	const hDefault = loadWithCacheFs();
+	assert.equal(hDefault.api.getConfig().cacheAlignEnabled, true);
+
+	// Disabled: must skip readDir and alignFullAudio, fall back to stream watcher
+	const hOff = loadWithCacheFs({ 'hubertfa-lyrics-cache-align-enabled': 'false' });
+	assert.equal(hOff.api.getConfig().cacheAlignEnabled, false);
+	let fullCallsOff = 0;
+	hOff.api.neri.defaultNeriEngine.isReady = () => true;
+	hOff.api.neri.defaultNeriEngine.alignFullAudio = async () => {
+		fullCallsOff += 1;
+		return new Map();
+	};
+	const abortOff = new AbortController();
+	await hOff.api.alignLyrics({ songId: '888', lines, signal: abortOff.signal });
+	assert.equal(hOff.getCounts().readDirCalls, 0);
+	assert.equal(fullCallsOff, 0);
+	assert.ok(hOff.callbacks.size > 0, 'should attach stream watcher when cache align is disabled');
+	abortOff.abort();
+
+	// Enabled: must read .uc cache and invoke alignFullAudio
+	const hOn = loadWithCacheFs({ 'hubertfa-lyrics-cache-align-enabled': 'true' });
+	assert.equal(hOn.api.getConfig().cacheAlignEnabled, true);
+	let fullCallsOn = 0;
+	hOn.api.neri.defaultNeriEngine.isReady = () => true;
+	const stages = [];
+	hOn.api.neri.subscribeLocalOnnxStatus(({ analysis }) => {
+		if (analysis) stages.push(analysis.stage);
+	});
+	hOn.api.neri.defaultNeriEngine.alignFullAudio = async ({ onProgress }) => {
+		fullCallsOn += 1;
+		onProgress({ stage: 'inference', completed: 1, total: 2 });
+		return new Map([[0, [{ start_char: 0, end_char: 2, start_ms: 1000, end_ms: 2500 }]]]);
+	};
+	const resOn = await hOn.api.alignLyrics({ songId: '888', lines });
+	assert.equal(hOn.getCounts().readDirCalls, 1);
+	assert.equal(hOn.getCounts().readBinaryCalls, 1);
+	assert.equal(fullCallsOn, 1);
+	assert.deepEqual(stages, ['decode', 'inference', 'done']);
+	assert.equal(hOn.api.neri.getLocalOnnxStatus().analysis.completed, 1);
+	assert.equal(hOn.api.neri.getLocalOnnxStatus().analysis.total, 2);
+	assert.ok(resOn?.yrc?.lyric?.includes('(1000,1500,0)测试'));
+
+	const cancelled = loadWithCacheFs();
+	const controller = new AbortController();
+	cancelled.api.neri.defaultNeriEngine.isReady = () => true;
+	cancelled.api.neri.defaultNeriEngine.alignFullAudio = async ({ onProgress }) => {
+		controller.abort();
+		onProgress({ stage: 'inference', completed: 2, total: 2 });
+		return new Map();
+	};
+	await cancelled.api.alignLyrics({ songId: '888', lines, signal: controller.signal });
+	assert.equal(cancelled.api.neri.getLocalOnnxStatus().analysis, null);
+});
+
+test('pre-cache poller waits for .idx completion and reads Blob via betterncm.fs.readFile', async () => {
+	const { readOnlineCachedAudioBytes } = require('../src/aligner');
+	const plain = new Uint8Array(64);
+	for (let i = 0; i < plain.length; i += 1) plain[i] = i & 0xff;
+	const encrypted = new Uint8Array(plain.length);
+	for (let i = 0; i < plain.length; i += 1) encrypted[i] = plain[i] ^ 0xa3;
+
+	let idxJson = JSON.stringify({ size: '64', t: false, zone: ['0 31'] });
+	const fakeFs = {
+		readDir: async () => ['91234-999-hash.uc', '91234-999-hash.idx'],
+		readFileText: async () => idxJson,
+		// No readFileBinary: must fall back to readFile returning a Blob
+		readFile: async () => new Blob([encrypted]),
+	};
+
+	const prevLocalStorage = global.localStorage;
+	global.localStorage = { getItem: (k) => (k === 'hfa_ncm_cache_dir' ? 'C:\\NcmCache' : null) };
+	try {
+		const incomplete = await readOnlineCachedAudioBytes(91234, { fs: fakeFs, requireComplete: true });
+		assert.equal(incomplete, null, 'incomplete .idx must be skipped when requireComplete is true');
+	} finally {
+		global.localStorage = prevLocalStorage;
+	}
+
+	// Now test the background pre-cache poller inside bundled alignLyrics
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'true';
+	storage['hubertfa-lyrics-cache-align-enabled'] = 'true';
+	storage['hfa_ncm_cache_dir'] = 'C:\\NcmCache';
+
+	const callbacks = new Map();
+	const scheduled = [];
+	const state = { playing: { trackFileType: 'online', resourceTrackId: 91234 } };
+	const store = { getState: () => state, subscribe() {} };
+	const channel = {
+		call() {},
+		registerCall: {
+			__rnpMultiplexer: {
+				addListener(name, cb) { callbacks.set(name, cb); },
+				removeListener(name) { callbacks.delete(name); },
+			},
+		},
+	};
+	let timerId = 1;
+	const window = {
+		setTimeout(fn) {
+			const id = timerId++;
+			scheduled.push({ id, fn, cleared: false });
+			return id;
+		},
+		clearTimeout(id) {
+			const entry = scheduled.find((t) => t.id === id);
+			if (entry) entry.cleared = true;
+		},
+	};
+	vm.runInNewContext(MAIN_BUNDLE, {
+		window,
+		channel,
+		localStorage: storage,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: () => ({
+				_reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } },
+			}),
+		},
+		betterncm: { fs: fakeFs },
+		AudioContext: class {
+			async decodeAudioData() {
+				return { sampleRate: 16000, numberOfChannels: 1, length: 16000, getChannelData: () => new Float32Array(16000) };
+			}
+			async close() {}
+		},
+		fetch: async () => { throw new Error('unexpected fetch'); },
+	});
+
+	const api = window.rnpLyricAlignerBridge;
+	let fullCalls = 0;
+	api.neri.defaultNeriEngine.isReady = () => true;
+	api.neri.defaultNeriEngine.alignFullAudio = async () => {
+		fullCalls += 1;
+		return new Map([
+			[0, [{ start_char: 0, end_char: 2, start_ms: 1000, end_ms: 2500 }]],
+			[1, [{ start_char: 0, end_char: 2, start_ms: 4000, end_ms: 5500 }]],
+		]);
+	};
+
+	const updates = [];
+	const abort = new AbortController();
+	const timersBeforeAlign = scheduled.length;
+	const res = await api.alignLyrics({
+		songId: '91234',
+		lines: [
+			{ time: 1000, duration: 2000, originalLyric: '预缓' },
+			{ time: 4000, duration: 2000, originalLyric: '对齐' },
+		],
+		signal: abort.signal,
+		onUpdate: (u) => updates.push(u),
+	});
+
+	// Initially incomplete -> returns null, attaches stream watcher, and schedules poller
+	assert.equal(res, null);
+	assert.equal(fullCalls, 0);
+	assert.ok(callbacks.size > 0, 'stream watcher should attach while pre-cache is incomplete');
+	const pollTimers = scheduled.slice(timersBeforeAlign).filter((t) => !t.cleared);
+	assert.ok(pollTimers.length >= 1, 'background poller timer should be scheduled');
+
+	// Simulate NCM finishing the pre-cache download (.idx t:true)
+	idxJson = JSON.stringify({ size: '64', t: true, zone: ['0 63'] });
+	await pollTimers[pollTimers.length - 1].fn();
+
+	assert.equal(fullCalls, 1, 'poller must invoke alignFullAudio once .idx is complete');
+	assert.equal(callbacks.size, 0, 'stream watcher must stop after pre-cache full-audio alignment succeeds');
+	const alignedUpdate = updates.find((u) => !u.source?.predicted && u.yrc?.lyric?.includes('(1000,1500,0)预缓'));
+	assert.ok(alignedUpdate, 'poller must emit aligned YRC update');
+	abort.abort();
+});
+
+test('getNcmCacheDirs auto-discovers C:\\Users\\<user> NCM cache dir when env and getCachePath are unavailable', async () => {
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'true';
+	storage['hubertfa-lyrics-cache-align-enabled'] = 'true';
+
+	const expectedDir = 'C:\\Users\\alice\\AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache';
+	const readDirs = [];
+	const plain = new Uint8Array(64);
+	const encrypted = new Uint8Array(plain.length);
+	for (let i = 0; i < plain.length; i += 1) encrypted[i] = plain[i] ^ 0xa3;
+
+	const state = { playing: { trackFileType: 'online', resourceTrackId: 54321 } };
+	const store = { getState: () => state, subscribe() {} };
+	const window = { setTimeout() {}, clearTimeout() {} };
+	vm.runInNewContext(MAIN_BUNDLE, {
+		window,
+		localStorage: storage,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: () => ({
+				_reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } },
+			}),
+		},
+		betterncm: {
+			app: { getDataPath: async () => 'C:\\betterncm' },
+			fs: {
+				readDir: async (dir) => {
+					readDirs.push(dir);
+					if (dir === 'C:\\Users') return ['All Users', 'Default', 'Public', 'desktop.ini', 'alice'];
+					if (dir === expectedDir) return ['54321-999-hash.uc', '54321-999-hash.idx'];
+					return [];
+				},
+				exists: async (p) => p === expectedDir,
+				readFileText: async () => JSON.stringify({ size: '64', t: true, zone: ['0 63'] }),
+				readFileBinary: async () => encrypted.buffer,
+			},
+		},
+		AudioContext: class {
+			async decodeAudioData() {
+				return { sampleRate: 16000, numberOfChannels: 1, length: 16000, getChannelData: () => new Float32Array(16000) };
+			}
+			async close() {}
+		},
+		fetch: async () => { throw new Error('unexpected fetch'); },
+	});
+
+	const api = window.rnpLyricAlignerBridge;
+	let fullCalls = 0;
+	api.neri.defaultNeriEngine.isReady = () => true;
+	api.neri.defaultNeriEngine.alignFullAudio = async () => {
+		fullCalls += 1;
+		return new Map([[0, [{ start_char: 0, end_char: 2, start_ms: 1000, end_ms: 2500 }]]]);
+	};
+
+	const res = await api.alignLyrics({
+		songId: '54321',
+		lines: [{ time: 1000, duration: 2000, originalLyric: '发现' }],
+	});
+	assert.deepEqual(readDirs, ['C:\\Users', expectedDir]);
+	assert.equal(fullCalls, 1);
+	assert.ok(res?.yrc?.lyric?.includes('(1000,1500,0)发现'));
+});
+
+for (const hosted of [false, true]) {
+test(`bundled ${hosted ? 'BetterNCM' : 'direct'} worker routes results and cancels stale songs`, async (t) => {
+	const { Worker } = require('node:worker_threads');
+	const context = {
+		setTimeout, clearTimeout,
+		URL: { createObjectURL: blob => blob.code, revokeObjectURL() {} },
+		Blob: class { constructor(parts) { this.code = parts.join(''); } },
+		Worker: class {
+			constructor(code) {
+				this.thread = new Worker(`
+					const { parentPort } = require('node:worker_threads');
+					global.self = global;
+					self.postMessage = (data, transfer) => parentPort.postMessage(data, transfer);
+					parentPort.on('message', data => self.onmessage({ data }));
+					require('node:vm').runInThisContext(${JSON.stringify(code)});
+				`, { eval: true });
+				this.thread.on('error', err => this.onerror(err));
+				this.thread.on('message', data => this.onmessage({ data }));
+			}
+			postMessage(data, transfer) { this.thread.postMessage(data, transfer); }
+			terminate() { this.thread.terminate(); }
+		},
+	};
+	if (hosted) {
+		const html = require('node:fs').readFileSync(require.resolve('../src/worker-host.html'), 'utf8');
+		const parent = {};
+		let connect, thread;
+		const host = {
+			...context, parent,
+			window: { addEventListener(type, fn) { connect = fn; }, removeEventListener() {} },
+			Worker: class extends context.Worker {
+				constructor(code) { super(code); thread = this; }
+			},
+		};
+		vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], host);
+		Object.assign(context, {
+			location: { protocol: 'orpheus:' },
+			URL, MessageChannel,
+			Worker: class { constructor() { throw new Error('CSP forbids direct worker'); } },
+			betterncm: { fs: { mountDir: async () => 'http://localhost:3670/mounted_dir/unit/' } },
+			document: {
+				addEventListener() {}, removeEventListener() {},
+				body: { appendChild(frame) { frame.onload(); } },
+				createElement() {
+					return {
+						remove() { thread?.terminate(); },
+						contentWindow: { postMessage(data, target, ports) {
+							assert.equal(target, 'http://localhost:3670');
+							connect({ data, source: parent, origin: 'orpheus://orpheus', ports });
+						} },
+					};
+				},
+			},
+		});
+	}
+	vm.runInNewContext(MAIN_BUNDLE.replace('__require("./main.js");',
+		'globalThis.client = __require("./neri/worker-client.js");'), context);
+	const runtime = `var ort = {
+		env: { wasm: {} }, Tensor: class {},
+		InferenceSession: { async create() { return { async run() {
+			const data = new Float32Array(1000 * 128);
+			for (let i = 0; i < 1000; i++) {
+				data[i * 128] = 4;
+				const voiced = i >= 200 && i <= 210;
+				data[i * 128 + 10] = voiced ? 8 : 0;
+				data[i * 128 + 127] = voiced ? 5 : -5;
+			}
+			return { output: { data } };
+		} }; } }
+	};`;
+	const warmup = [];
+	const worker = await context.client.startWorker(runtime, {}, new Uint8Array(), buildMinimalPronBin(),
+		null, null, event => warmup.push(event.stage));
+	assert.deepEqual(warmup, ['warmup']);
+	assert.ok(Number.isFinite(worker.warmupMs));
+	t.after(() => worker.dispose());
+	assert.equal(worker.host, hosted ? 'localhost' : 'direct');
+	const { createNeriEngine } = require('../src/neri/engine');
+	const engine = createNeriEngine();
+	engine.configure({ worker });
+	const encoded = new Uint8Array([1, 2, 3].map(n => n ^ 0xa3));
+	const decoded = engine.decodeCache(encoded);
+	assert.equal(encoded.byteLength, 0, 'the owned cache buffer must detach immediately');
+	assert.deepEqual([...new Uint8Array(await decoded)], [1, 2, 3]);
+	const planes = [new Float32Array(32000), new Float32Array(32000)];
+	const full = engine.alignFullAudio({ planes, sampleRate: 16000,
+		lines: [{ time: 0, duration: 1000, originalLyric: '你' }] });
+	assert.deepEqual(planes.map(p => p.byteLength), [0, 0]);
+	assert.equal((await full).size, 1);
+	const args = {
+		pcm16k: new Float32Array(25 * 16000),
+		lines: [3000, 19000].map(time => ({ time, duration: 3000, originalLyric: '你' })),
+	};
+	const controller = new AbortController();
+	const stale = worker.call('alignFullAudio', { ...args, signal: controller.signal });
+	controller.abort();
+	assert.equal((await stale).size, 0);
+	let ticked = false;
+	setTimeout(() => { ticked = true; }, 0);
+	const progress = [];
+	const result = await worker.call('alignFullAudio', { ...args, onProgress: event => {
+		progress.push(event.stage === 'inference' ? [event.completed, event.total] : event.stage);
+	} });
+	assert.deepEqual(progress, ['prepare', [0, 2], [1, 2], [2, 2], 'align']);
+	assert.ok(ticked);
+	assert.equal(result.get(1)[0].start_ms, 20000);
+});
+}
+
+test('channel mix preserves levels, resamples, and isolates partial byte views', () => {
+	const { mixChannels, audioBuffer } = require('../src/neri/audio');
+	const left = Float32Array.of(1, 0, 0.5, -1);
+	const right = Float32Array.of(-1, 1, 1, -1);
+	assert.deepEqual([...mixChannels([left, right], 32000)], [0, 0.75]);
+	const bytes = Uint8Array.of(9, 4, 5, 8);
+	assert.equal(audioBuffer(bytes, true), bytes.buffer);
+	assert.deepEqual([...new Uint8Array(audioBuffer(bytes.subarray(1, 3), true))], [4, 5]);
+	assert.notEqual(audioBuffer(bytes), bytes.buffer);
+});
+
+test('cache index shares scans, refreshes completion and forgets stale paths', async () => {
+	const { findNcmCacheAudioFile, readOnlineCachedAudioBytes } = require('../src/aligner');
+	const saved = global.localStorage;
+	global.localStorage = { getItem: () => 'C:\\UnitCache' };
+	let scans = 0, complete = false, removed = false;
+	const fs = {
+		readDir: async dir => {
+			if (dir !== 'C:\\UnitCache') return [];
+			scans++;
+			return [removed ? '11-new.uc' : '11-old.uc', '11-old.idx', '112-b.mp3'];
+		},
+		readFileText: async () => JSON.stringify({ t: complete }),
+		readFileBinary: async () => new ArrayBuffer(0),
+	};
+	try {
+		const [a, b] = await Promise.all([11, 112].map(id => findNcmCacheAudioFile(id, { fs })));
+		assert.equal(a.complete, false);
+		assert.equal(b.path, 'C:\\UnitCache\\112-b.mp3');
+		complete = true;
+		assert.equal((await findNcmCacheAudioFile(11, { fs })).complete, true);
+		assert.equal(scans, 1);
+		removed = true;
+		assert.equal(await readOnlineCachedAudioBytes(11, { fs }), null);
+		assert.equal((await findNcmCacheAudioFile(11, { fs })).path, 'C:\\UnitCache\\11-new.uc');
+		assert.equal(scans, 2);
+	} finally {
+		global.localStorage = saved;
+	}
 });
