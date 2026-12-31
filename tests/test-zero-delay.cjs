@@ -1,6 +1,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
+const { bundleMain } = require('../scripts/bundle.cjs');
+const MAIN_BUNDLE = bundleMain();
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
@@ -39,7 +41,7 @@ function createHarness({ playing, playingList, readLocal, fetchImpl, initialStor
 		},
 		...(readLocal ? { rnpLocalLyricsBridge: { readLocal } } : {}),
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window,
 		channel,
 		localStorage: storage,
@@ -99,19 +101,13 @@ test('layer 1: phoneme-weighted prediction emits immediately without persisting 
 
 test('layer 2: aligning first chorus immediately projects scaled real timing onto identical future chorus', async () => {
 	const updates = [];
-	const h = createHarness({
-		fetchImpl: async () => ({
-			ok: true,
-			status: 200,
-			async json() {
-				// Skewed real timing: char 0 takes 25% (1000ms), char 1 takes 75% (3000ms)
-				return [
-					{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 2000 },
-					{ start_char: 1, end_char: 2, start_ms: 2000, end_ms: 5000 },
-				];
-			},
-		}),
-	});
+	const h = createHarness();
+	h.api.neri.defaultNeriEngine.isReady = () => true;
+	h.api.neri.defaultNeriEngine.alignLinePcm = async () => [
+		// Skewed real timing: char 0 takes 25% (1000ms), char 1 takes 75% (3000ms)
+		{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 2000 },
+		{ start_char: 1, end_char: 2, start_ms: 2000, end_ms: 5000 },
+	];
 	const abort = new AbortController();
 	const lines = [
 		{ time: 1000, duration: 4000, originalLyric: '副歌' },
@@ -141,18 +137,12 @@ test('layer 2: aligning first chorus immediately projects scaled real timing ont
 
 test('layer 3: anti-jump defers overwriting currently-sung line while saving real timing immediately', async () => {
 	const updates = [];
-	const h = createHarness({
-		fetchImpl: async () => ({
-			ok: true,
-			status: 200,
-			async json() {
-				return [
-					{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 1400 },
-					{ start_char: 1, end_char: 2, start_ms: 1400, end_ms: 5000 },
-				];
-			},
-		}),
-	});
+	const h = createHarness();
+	h.api.neri.defaultNeriEngine.isReady = () => true;
+	h.api.neri.defaultNeriEngine.alignLinePcm = async () => [
+		{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 1400 },
+		{ start_char: 1, end_char: 2, start_ms: 1400, end_ms: 5000 },
+	];
 	const abort = new AbortController();
 	const lines = [{ time: 1000, duration: 4000, originalLyric: '测试' }];
 	await h.api.alignLyrics({ songId: '789', lines, signal: abort.signal, onUpdate: (u) => updates.push(u) });
@@ -178,58 +168,6 @@ test('layer 3: anti-jump defers overwriting currently-sung line while saving rea
 	const latestWords = parseYrcWords(updates[updates.length - 1].yrc.lyric);
 	assert.equal(latestWords[0].duration, 400);
 	assert.equal(latestWords[1].duration, 3600);
-	abort.abort();
-});
-
-test('layer 4: next unencrypted local track in queue is pre-aligned into memory cache', async () => {
-	const nextPath = 'C:\\Music\\next-track.flac';
-	let fetchCalls = 0;
-	const h = createHarness({
-		playing: { trackFileType: 'online', resourceTrackId: 789 },
-		playingList: {
-			currentIndex: 0,
-			trackQueue: [
-				{ id: 789 },
-				{ id: 999, localTrack: { filename: nextPath, encryptFile: false } },
-			],
-		},
-		readLocal: async (p) => (p === nextPath ? '[00:01.00]你好\n[00:05.00]世界' : ''),
-		fetchImpl: async (url, opts) => {
-			if (String(url).endsWith('/predict')) return { ok: true, status: 200, async json() { return []; } };
-			fetchCalls += 1;
-			const body = JSON.parse(opts.body);
-			return {
-				ok: true,
-				status: 200,
-				async json() {
-					return [{ text: body.text[0], start_ms: body.start, end_ms: body.start + 500, start_char: 0, end_char: 1 }];
-				},
-			};
-		},
-	});
-	const abort = new AbortController();
-	await h.api.alignLyrics({
-		songId: '789',
-		lines: [{ time: 1000, duration: 3000, originalLyric: '在线歌曲' }],
-		signal: abort.signal,
-	});
-	// Run the scheduled 1500ms pre-align timer
-	const prealignTimer = h.timers.find((t) => !t.cancelled && t.delay === 1500);
-	assert.ok(prealignTimer, 'expected pre-align timer to be scheduled');
-	await prealignTimer.fn();
-	assert.equal(fetchCalls, 2, 'expected 2 lines of next local track to be pre-aligned');
-
-	// Now switch to that next local track and verify instant cache hit with 0 extra fetches
-	h.state.playing = { trackFileType: 'local', curPlaying: { localTrack: { filename: nextPath, encryptFile: false } } };
-	const cached = await h.api.alignLyrics({
-		songId: '999',
-		lines: [
-			{ time: 1000, duration: 4000, originalLyric: '你好' },
-			{ time: 5000, duration: 4000, originalLyric: '世界' },
-		],
-	});
-	assert.ok(cached?.yrc?.lyric);
-	assert.equal(fetchCalls, 2, 'switching to pre-aligned local track must hit cache with 0 new requests');
 	abort.abort();
 });
 
@@ -271,11 +209,10 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 			},
 		},
 	};
-	let backendVersion = '2';
-	let fetchCount = 0;
+	let alignCount = 0;
 	const loadPlugin = () => {
 		const window = { setTimeout() {}, clearTimeout() {} };
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		vm.runInNewContext(MAIN_BUNDLE, {
 			window,
 			channel,
 			localStorage: storage,
@@ -291,26 +228,19 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 				}),
 			},
 			betterncm: { fs: { readFileText: () => 'test-key' } },
-			fetch: async (url) => {
-				if (String(url).includes('/api/plugin-cache/sync')) {
-					return { ok: true, status: 200, async json() { return { ok: true }; } };
-				}
-				fetchCount += 1;
-				return {
-					ok: true,
-					status: 200,
-					headers: { get: (name) => (name === 'X-HubertFA-Align-Version' ? backendVersion : null) },
-					async json() {
-						// Skewed real timing: char 0 takes 25% (500ms), char 1 takes 75% (1500ms)
-						return [
-							{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 1500 },
-							{ start_char: 1, end_char: 2, start_ms: 1500, end_ms: 3000 },
-						];
-					},
-				};
-			},
+			fetch: async () => { throw new Error('unexpected fetch'); },
 		});
-		return window.rnpLyricAlignerBridge;
+		const api = window.rnpLyricAlignerBridge;
+		api.neri.defaultNeriEngine.isReady = () => true;
+		api.neri.defaultNeriEngine.alignLinePcm = async () => {
+			alignCount += 1;
+			// Skewed real timing: char 0 takes 25% (500ms), char 1 takes 75% (1500ms)
+			return [
+				{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 1500 },
+				{ start_char: 1, end_char: 2, start_ms: 1500, end_ms: 3000 },
+			];
+		};
+		return api;
 	};
 
 	const api1 = loadPlugin();
@@ -349,25 +279,14 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(v4Keys.length, 1);
 	const envelope = JSON.parse(storage[v4Keys[0]]);
 	assert.equal(envelope.version, 'v4');
-	assert.equal(envelope.pluginVersion, '0.4.4');
-	assert.equal(envelope.alignVersion, '2');
+	assert.equal(envelope.pluginVersion, api1.version);
+	assert.equal(envelope.alignVersion, 'neri-v3');
 	assert.equal(typeof envelope.updatedAt, 'number');
 	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v4 save');
 	assert.ok(storage['hubertfa-lyrics-timing-v3-999-other'], 'old key for unrelated song 999 must stay');
-	assert.equal(fetchCount, 1);
+	assert.equal(alignCount, 1);
 
-	// Bump stored alignVersion -> existing v4 serves as Tier 3 legacy fallback while rebuilding
-	storage['hubertfa-lyrics-align-version'] = '3';
-	backendVersion = '3';
 	const api2 = loadPlugin();
-	const updates2 = [];
-	const abort2 = new AbortController();
-	await api2.alignLyrics({ songId: '789', lines, signal: abort2.signal, onUpdate: (u) => updates2.push(u) });
-	assert.equal(updates2[0].source.legacyCache, true);
-	assert.equal(updates2[0].source.predicted, undefined);
-	assert.ok(callbacks.size > 0);
-	abort2.abort();
-
 	// Brand-new song 555 with neither v4 nor legacy cache -> Tier 4 phoneme prediction
 	playing.resourceTrackId = 555;
 	const updates3 = [];
@@ -387,20 +306,12 @@ test('last line uses track remaining duration (capped at 15s) instead of hardcod
 	const submitted = [];
 	const h = createHarness({
 		playing: { trackFileType: 'online', resourceTrackId: 789, curTrack: { duration: 200000 } },
-		fetchImpl: async (_url, opts) => {
-			const buf = Buffer.from(await opts.body.arrayBuffer());
-			const nl = buf.indexOf(10);
-			const meta = JSON.parse(buf.subarray(0, nl).toString('utf8'));
-			submitted.push(meta);
-			return {
-				ok: true,
-				status: 200,
-				async json() {
-					return [{ start_char: 0, end_char: 1, start_ms: meta.start, end_ms: meta.start + 1000 }];
-				},
-			};
-		},
 	});
+	h.api.neri.defaultNeriEngine.isReady = () => true;
+	h.api.neri.defaultNeriEngine.alignLinePcm = async ({ lineStartMs, lineLengthMs, text, lang }) => {
+		submitted.push({ start: lineStartMs, length: lineLengthMs, text, lang });
+		return [{ start_char: 0, end_char: 1, start_ms: lineStartMs, end_ms: lineStartMs + 1000 }];
+	};
 	const abort = new AbortController();
 	const lastText = '奪えない 心咲く花 The Roses';
 	const lines = [{ time: 180000, duration: 0, originalLyric: lastText }];
@@ -486,25 +397,24 @@ test('pure-frontend prediction uses Chinese bitmaps, English weights, and Japane
 	assert.equal(Object.keys(h.storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-')).length, 0);
 });
 
-test('clearLegacyCache removes only legacy and mismatched alignVersion entries while preserving current v4', () => {
+test('clearLegacyCache removes only legacy timing-v* entries while preserving current v4', () => {
 	const h = createHarness({
 		initialStorage: {
-			'hubertfa-lyrics-align-version': '2',
 			'hubertfa-lyrics-timing-v2-100-old': '[]',
 			'hubertfa-lyrics-timing-v3-200-old': JSON.stringify({ version: 'v3', alignVersion: '1', entries: [] }),
-			'hubertfa-lyrics-timing-v4-300-stale': JSON.stringify({ version: 'v4', alignVersion: '1', entries: [] }),
-			'hubertfa-lyrics-timing-v4-400-current': JSON.stringify({ version: 'v4', alignVersion: '2', entries: [] }),
+			'hubertfa-lyrics-timing-v4-400-current': JSON.stringify({ version: 'v4', alignVersion: 'neri-v3', entries: [] }),
 		},
 	});
 
-	assert.deepEqual({ ...h.api.getCacheStats() }, { current: 1, legacy: 3 });
+	assert.equal(h.api.getCacheStats().current, 1);
+	assert.equal(h.api.getCacheStats().legacy, 2);
 	const removed = h.api.clearLegacyCache();
-	assert.equal(removed, 3);
-	assert.deepEqual({ ...h.api.getCacheStats() }, { current: 1, legacy: 0 });
+	assert.equal(removed, 2);
+	assert.equal(h.api.getCacheStats().current, 1);
+	assert.equal(h.api.getCacheStats().legacy, 0);
 	assert.ok(h.storage['hubertfa-lyrics-timing-v4-400-current']);
 	assert.equal(h.storage['hubertfa-lyrics-timing-v2-100-old'], undefined);
 	assert.equal(h.storage['hubertfa-lyrics-timing-v3-200-old'], undefined);
-	assert.equal(h.storage['hubertfa-lyrics-timing-v4-300-stale'], undefined);
 });
 
 test('metadata/credit lines are filtered from prediction, alignment, and language detection', async () => {
@@ -516,20 +426,12 @@ test('metadata/credit lines are filtered from prediction, alignment, and languag
 			resourceTrackId: 789,
 			curTrack: { name: '晴天', artists: [{ name: '周杰伦' }] },
 		},
-		fetchImpl: async (_url, opts) => {
-			const buf = Buffer.from(await opts.body.arrayBuffer());
-			const nl = buf.indexOf(10);
-			const meta = JSON.parse(buf.subarray(0, nl).toString('utf8'));
-			submitted.push(meta);
-			return {
-				ok: true,
-				status: 200,
-				async json() {
-					return [{ start_char: 0, end_char: 1, start_ms: meta.start, end_ms: meta.start + 500 }];
-				},
-			};
-		},
 	});
+	h.api.neri.defaultNeriEngine.isReady = () => true;
+	h.api.neri.defaultNeriEngine.alignLinePcm = async ({ lineStartMs, lineLengthMs, text, lang }) => {
+		submitted.push({ start: lineStartMs, length: lineLengthMs, text, lang });
+		return [{ start_char: 0, end_char: 1, start_ms: lineStartMs, end_ms: lineStartMs + 500 }];
+	};
 
 	// Filtered metadata lines
 	const metaCases = [
@@ -622,86 +524,6 @@ test('korean, french, and rap detection + pure-frontend prediction', async () =>
 	);
 });
 
-test('Japanese kanji without romanLyric calls /predict fallback and degrades cleanly offline', async () => {
-	// 1. Without romanLyric + online backend -> calls /predict once and upgrades prediction without persisting
-	let predictCalls = 0;
-	const updates = [];
-	const h = createHarness({
-		fetchImpl: async (url, opts) => {
-			if (String(url).endsWith('/predict')) {
-				predictCalls += 1;
-				const body = JSON.parse(opts.body);
-				assert.equal(body.lang, 'ja');
-				assert.equal(body.lines.length, 1);
-				assert.equal(body.lines[0].text, '心が震え出す');
-				return {
-					ok: true,
-					status: 200,
-					headers: { get: (n) => (n === 'X-HubertFA-Align-Version' ? '2' : null) },
-					async json() {
-						return [[0, [
-							{ start_char: 0, end_char: 1, start_ms: 1080, end_ms: 2800 },
-							{ start_char: 1, end_char: 2, start_ms: 2800, end_ms: 3400 },
-						]]];
-					},
-				};
-			}
-			throw new Error('unexpected non-predict fetch');
-		},
-	});
-	const abort = new AbortController();
-	const linesNoRoma = [
-		{ time: 1000, duration: 3000, originalLyric: '心が震え出す' },
-		{ time: 4500, duration: 2000, originalLyric: 'きみとずっと' }, // kana-only: must not be sent
-	];
-	await h.api.alignLyrics({ songId: '789', lines: linesNoRoma, signal: abort.signal, onUpdate: (u) => updates.push(u) });
-	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
-	abort.abort();
-
-	assert.equal(predictCalls, 1);
-	assert.ok(updates.length >= 2);
-	const words = parseYrcWords(updates[updates.length - 1].yrc.lyric.split('\n')[0]);
-	assert.equal(words[0].text, '心');
-	assert.equal(words[0].duration, 1720);
-	assert.equal(Object.keys(h.storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-')).length, 0);
-
-	// 2. Without romanLyric + offline backend -> silently keeps local frontend prediction
-	const offlineUpdates = [];
-	const hOff = createHarness({
-		fetchImpl: async () => { throw new Error('offline'); },
-	});
-	const abortOff = new AbortController();
-	await hOff.api.alignLyrics({
-		songId: '789',
-		lines: [{ time: 1000, duration: 3000, originalLyric: '心が震え出す' }],
-		signal: abortOff.signal,
-		onUpdate: (u) => offlineUpdates.push(u),
-	});
-	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
-	abortOff.abort();
-	assert.equal(offlineUpdates.length, 1);
-	assert.equal(offlineUpdates[0].source.name, 'LyricAligner(音素)');
-
-	// 3. With romanLyric -> zero /predict requests
-	let romaPredictCalls = 0;
-	const hRoma = createHarness({
-		fetchImpl: async (url) => {
-			if (String(url).endsWith('/predict')) romaPredictCalls += 1;
-			throw new Error('offline');
-		},
-	});
-	const abortRoma = new AbortController();
-	await hRoma.api.alignLyrics({
-		songId: '789',
-		lines: [{ time: 1000, duration: 3000, originalLyric: '心が震え出す', romanLyric: 'ko ko ro ga fu ru e da su' }],
-		signal: abortRoma.signal,
-		onUpdate: () => {},
-	});
-	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
-	abortRoma.abort();
-	assert.equal(romaPredictCalls, 0);
-});
-
 test('API interception injects YRC on fetch when enabled and passes through when disabled', async () => {
 	const makeApiHarness = (interceptSetting, origFetch) => {
 		const storage = Object.create({
@@ -722,7 +544,7 @@ test('API interception injects YRC on fetch when enabled and passes through when
 				__rnpMultiplexer: { addListener() {}, removeListener() {} },
 			}),
 		};
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		vm.runInNewContext(MAIN_BUNDLE, {
 			window: windowObj,
 			channel,
 			localStorage: storage,
@@ -794,40 +616,6 @@ test('API interception injects YRC on fetch when enabled and passes through when
 	assert.ok(parseYrcWords(cloudRes.data.yrc)[0].time >= 1000);
 });
 
-test('version compatibility checks handle semver, API range, and legacy server', () => {
-	const { api } = createHarness();
-	assert.equal(api.version, '0.4.4');
-	assert.equal(api.apiVersion, 1);
-	assert.equal(api.minServerVersion, '0.3.0');
-	assert.equal(api.compareSemver('0.3.0', '0.3.0'), 0);
-	assert.equal(api.compareSemver('0.3.2', '0.3.0'), 1);
-	assert.equal(api.compareSemver('0.2.9', '0.3.0'), -1);
-
-	const ok = api.evaluateServerCompat({ serverVersion: '0.3.0', apiVersion: 1, minPluginVersion: '0.3.0' });
-	assert.equal(ok.compatible, true);
-	assert.equal(ok.level, 'ok');
-
-	const srvOld = api.evaluateServerCompat({ serverVersion: '0.2.0', apiVersion: 1, minPluginVersion: '0.2.0' });
-	assert.equal(srvOld.compatible, false);
-	assert.equal(srvOld.level, 'incompatible');
-
-	const pluginOld = api.evaluateServerCompat({ serverVersion: '0.5.0', apiVersion: 1, minPluginVersion: '0.5.0' });
-	assert.equal(pluginOld.compatible, false);
-	assert.equal(pluginOld.level, 'incompatible');
-
-	const apiOld = api.evaluateServerCompat({ serverVersion: '0.3.0', apiVersion: 0, minPluginVersion: '0.3.0' });
-	assert.equal(apiOld.compatible, false);
-	assert.equal(apiOld.level, 'incompatible');
-
-	const apiNew = api.evaluateServerCompat({ serverVersion: '1.0.0', apiVersion: 2, minPluginVersion: '0.3.0' });
-	assert.equal(apiNew.compatible, false);
-	assert.equal(apiNew.level, 'incompatible');
-
-	const legacy = api.evaluateServerCompat({ alignVersion: '1' });
-	assert.equal(legacy.compatible, true);
-	assert.equal(legacy.level, 'warn');
-});
-
 test('interlude lines cap predicted vocal duration and preserve instrumental gap', async () => {
 	const updates = [];
 	const h = createHarness({
@@ -867,26 +655,18 @@ test('chorus projection across interludes avoids stretching and squishing', asyn
 		const updates = [];
 		const h = createHarness({
 			playing: { trackFileType: 'online', resourceTrackId: 902, curTrack: { duration: 180000 } },
-			fetchImpl: async (_url, opts) => {
-				const buf = Buffer.from(await opts.body.arrayBuffer());
-				const nl = buf.indexOf(10);
-				const meta = JSON.parse(buf.subarray(0, nl).toString('utf8'));
-				const chars = Array.from(meta.text);
-				return {
-					ok: true,
-					status: 200,
-					async json() {
-						return chars.map((ch, i) => ({
-							text: ch,
-							start_char: i,
-							end_char: i + 1,
-							start_ms: meta.start + 50 + i * 400,
-							end_ms: meta.start + 50 + (i + 1) * 400,
-						}));
-					},
-				};
-			},
 		});
+		h.api.neri.defaultNeriEngine.isReady = () => true;
+		h.api.neri.defaultNeriEngine.alignLinePcm = async ({ lineStartMs, text }) => {
+			const chars = Array.from(text);
+			return chars.map((ch, i) => ({
+				text: ch,
+				start_char: i,
+				end_char: i + 1,
+				start_ms: lineStartMs + 50 + i * 400,
+				end_ms: lineStartMs + 50 + (i + 1) * 400,
+			}));
+		};
 		const abort = new AbortController();
 		await h.api.alignLyrics({ songId: '902', lines, signal: abort.signal, onUpdate: (u) => updates.push(u) });
 		const onProgress = h.callbacks.get('audioplayer.onPlayProgress');
@@ -1007,7 +787,7 @@ test('AMLL TTML parser and API interception prioritize Official > AMLL > LyricAl
 				__rnpMultiplexer: { addListener() {}, removeListener() {} },
 			}),
 		};
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		vm.runInNewContext(MAIN_BUNDLE, {
 			window: windowObj,
 			channel,
 			localStorage: storage,
@@ -1118,7 +898,7 @@ test('user-configurable priority order overrides default Official > AMLL > Lyric
 	const windowObj = { fetch: origFetch, setTimeout() { return 0; }, clearTimeout() {} };
 	const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: 888 } }), subscribe() {} };
 	const channel = { call() {}, registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }) };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		localStorage: storage,
@@ -1200,7 +980,7 @@ test('first-use welcome modal shows once, persists welcome-seen, and supports re
 	const windowObj = { setTimeout() { return 0; }, clearTimeout() {} };
 	const store = { getState: () => ({ playing: {} }), subscribe() {} };
 	const channel = { call() {}, registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }) };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		localStorage: storage,
@@ -1243,45 +1023,6 @@ test('first-use welcome modal shows once, persists welcome-seen, and supports re
 	assert.equal(body.children.length, 0);
 	assert.equal(api.showWelcomeModal(false), false, 'must not reappear after dismissal');
 	assert.equal(api.showWelcomeModal(true), true, 'force reopen from settings must work');
-});
-
-test('sendServerHeartbeat reports plugin version to /health, updates compat, and degrades cleanly offline', async () => {
-	const requested = [];
-	const h = createHarness({
-		fetchImpl: async (url) => {
-			requested.push(String(url));
-			return {
-				ok: true,
-				json: async () => ({
-					ok: true,
-					serverVersion: '0.3.0',
-					apiVersion: 1,
-					minPluginVersion: '0.3.0',
-				}),
-			};
-		},
-	});
-	const ok = await h.api.sendServerHeartbeat(true);
-	assert.equal(ok, true);
-	assert.equal(requested.length, 1);
-	assert.ok(requested[0].includes('/health?pluginVersion='), `unexpected url: ${requested[0]}`);
-	assert.ok(requested[0].includes('apiVersion=1'), `unexpected url: ${requested[0]}`);
-	assert.equal(h.api.getCompatibility().compatible, true);
-
-	// Throttled non-force call right after should skip
-	const skipped = await h.api.sendServerHeartbeat(false);
-	assert.equal(skipped, false);
-	assert.equal(requested.length, 1);
-
-	const hOff = createHarness({
-		fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
-	});
-	assert.equal(await hOff.api.sendServerHeartbeat(true), false);
-
-	const hErr = createHarness({
-		fetchImpl: async () => ({ ok: false, status: 503 }),
-	});
-	assert.equal(await hErr.api.sendServerHeartbeat(true), false);
 });
 
 test('AMLL TTML duet downgrade merges alternating lines chronologically and preserves true overlaps separately', () => {
@@ -1462,7 +1203,7 @@ test('pure-JS Kugou KRC and QQ QRC decrypt, parse, score, and skip local aligner
 		return { ok: false, status: 404 };
 	};
 
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		console,
 		URL,
@@ -1565,7 +1306,7 @@ test('lyric source availability probes handle ok, warn, off, disabled, and aggre
 			call() {},
 			registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
 		};
-		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		vm.runInNewContext(MAIN_BUNDLE, {
 			window: windowObj,
 			channel,
 			console,
@@ -1624,6 +1365,7 @@ test('lyric source availability probes handle ok, warn, off, disabled, and aggre
 	const failFetch = async () => new Response('', { status: 500 });
 
 	const apiOk = makeApi(okFetch);
+	apiOk.neri.defaultNeriEngine.isReady = () => true;
 	const offRes = await apiOk.checkLyricSourceAvailability('official');
 	assert.equal(offRes.status, 'ok');
 	assert.equal(offRes.label, '内置可用');
@@ -1642,7 +1384,7 @@ test('lyric source availability probes handle ok, warn, off, disabled, and aggre
 
 	const alignOk = await apiOk.checkLyricSourceAvailability('aligner');
 	assert.equal(alignOk.status, 'ok');
-	assert.match(alignOk.label, /^模型可用 · \d+ms$/);
+	assert.equal(alignOk.label, '模型已就绪');
 
 	const allOk = await apiOk.checkAllLyricSourcesAvailability();
 	assert.deepEqual(Object.keys(allOk).sort(), ['aligner', 'amll', 'kugou', 'official', 'qq']);
@@ -1650,16 +1392,17 @@ test('lyric source availability probes handle ok, warn, off, disabled, and aggre
 		assert.equal(allOk[k].status, 'ok', `${k} should be ok`);
 	}
 
-	// Failure states
+	// Failure / model-not-ready states
 	const amllFail = await apiOk.checkLyricSourceAvailability('amll', { fetchImpl: failFetch });
 	assert.equal(amllFail.status, 'off');
 	const kgFail = await apiOk.checkLyricSourceAvailability('kugou', { fetchImpl: failFetch });
 	assert.equal(kgFail.status, 'off');
 	const qqFail = await apiOk.checkLyricSourceAvailability('qq', { fetchImpl: failFetch });
 	assert.equal(qqFail.status, 'off');
-	const alignFail = await apiOk.checkLyricSourceAvailability('aligner', { fetchImpl: failFetch });
+	apiOk.neri.defaultNeriEngine.isReady = () => false;
+	const alignFail = await apiOk.checkLyricSourceAvailability('aligner');
 	assert.equal(alignFail.status, 'warn');
-	assert.equal(alignFail.label, '仅音素（未连服务）');
+	assert.equal(alignFail.label, '仅节奏估算');
 
 	// Disabled states
 	storage['hubertfa-lyrics-amll-enabled'] = 'false';
@@ -1700,7 +1443,7 @@ test('API interception and alignLyrics attach dual-version amllRaw alongside dow
 		call() {},
 		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		console,
@@ -1817,7 +1560,7 @@ test('QQ QRC decrypts real QQ Music ciphertext block and resolves NCM 3.1.x curP
 		call() {},
 		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		console,
@@ -1936,7 +1679,7 @@ test('auto-best-lyrics selects preferred high-confidence source across official,
 		call() {},
 		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		console,
@@ -2094,84 +1837,6 @@ test('universal mode reuses same-song v4 model cache saved under different line 
 	assert.equal(words0[0].duration, 600);
 });
 
-test('plugin cache snapshot syncs localStorage entries to server and honors pendingCacheDeletes', async () => {
-	const syncBodies = [];
-	let pendingDeletes = null;
-	const k1 = 'hubertfa-lyrics-timing-v4-11111-abc';
-	const k2 = 'hubertfa-lyrics-timing-v4-22222-def';
-	const h = createHarness({
-		initialStorage: {
-			[k1]: JSON.stringify({
-				version: 'v4',
-				alignVersion: '2',
-				updatedAt: 1700000002000,
-				songId: '11111',
-				songName: '测试歌一',
-				artist: '歌手A',
-				mode: 'online',
-				lang: 'zh',
-				totalLines: 1,
-				lineTexts: { 0: '你好' },
-				entries: [[0, [{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 1400 }, { start_char: 1, end_char: 2, start_ms: 1400, end_ms: 1900 }]]],
-			}),
-			[k2]: JSON.stringify({
-				version: 'v4',
-				alignVersion: '2',
-				updatedAt: 1700000001000,
-				songId: '22222',
-				songName: '测试歌二',
-				artist: '歌手B',
-				mode: 'online',
-				lang: 'ja',
-				totalLines: 1,
-				lineTexts: { 0: '夢' },
-				entries: [[0, [{ start_char: 0, end_char: 1, start_ms: 2000, end_ms: 2500 }]]],
-			}),
-		},
-		fetchImpl: async (url, init = {}) => {
-			const u = String(url);
-			if (u.includes('/health')) {
-				return {
-					ok: true,
-					json: async () => ({
-						ok: true,
-						serverVersion: '0.3.0',
-						apiVersion: 1,
-						minPluginVersion: '0.3.0',
-						...(pendingDeletes ? { pendingCacheDeletes: pendingDeletes } : {}),
-					}),
-				};
-			}
-			if (u.includes('/api/plugin-cache/sync')) {
-				syncBodies.push(JSON.parse(init.body));
-				return { ok: true, json: async () => ({ ok: true }) };
-			}
-			return { ok: false };
-		},
-	});
-
-	const snap = h.api.buildPluginCacheSnapshot();
-	assert.equal(snap.length, 2);
-	assert.equal(snap[0].songName, '测试歌一');
-	assert.equal(snap[0].lines[0].text, '你好');
-	assert.equal(snap[0].lines[0].tokens[0].text, '你');
-
-	// First heartbeat syncs both songs from localStorage to server
-	await h.api.sendServerHeartbeat(true);
-	assert.equal(syncBodies.length, 1);
-	assert.equal(syncBodies[0].songs.length, 2);
-
-	// Server queues deletion of k1 -> next heartbeat deletes k1 from localStorage and acks
-	pendingDeletes = { seq: 5, all: false, keys: [k1] };
-	await h.api.sendServerHeartbeat(true);
-	assert.equal(h.storage[k1], undefined, 'deleted key must be removed from plugin localStorage');
-	assert.ok(h.storage[k2], 'unrelated key must stay');
-	assert.equal(syncBodies.length, 2);
-	assert.equal(syncBodies[1].ackDeleteSeq, 5);
-	assert.equal(syncBodies[1].songs.length, 1);
-	assert.equal(syncBodies[1].songs[0].songKey, k2);
-});
-
 test('resolveBestWordLyric early-stops on high-confidence preferred source and aborts slower fetches', async () => {
 	const zlib = require('node:zlib');
 	const fullOfficialYrc = [
@@ -2241,7 +1906,7 @@ test('resolveBestWordLyric early-stops on high-confidence preferred source and a
 		call() {},
 		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		console,
@@ -2328,7 +1993,7 @@ test('custom events fire on ready, config change, cache clear, and lyrics update
 		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
 	};
 	const windowObj = { fetch: async () => new Response('', { status: 404 }), setTimeout, clearTimeout };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		console,
@@ -2480,7 +2145,7 @@ test('AMLL mirror preference, miss-cache TTL, resolve timeout cap, and fetch sig
 	const FakeDate = class extends Date {
 		static now() { return fakeNow; }
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window: windowObj,
 		channel,
 		console,
@@ -2759,86 +2424,85 @@ test('phoneme prediction upgrades: pause separation, tail concentration, stress/
 	assert.equal(h.api.calibrateLineWithAudioEnvelope(flatNoise, 10000, 3000, base, sr), null);
 });
 
-test('server auto-launch command, hide-tray, follow-process, and executablePath auto-learning', async () => {
-	const execCalls = [];
-	const storage = Object.create(null);
-	storage['hubertfa-lyrics-auto-launch-server'] = 'true';
-	storage['hubertfa-lyrics-hide-server-tray'] = 'true';
-	storage['hubertfa-lyrics-follow-ncm-exit'] = 'true';
-	const windowObj = { setTimeout, clearTimeout };
-	const store = { getState: () => ({ playing: {} }), subscribe() {} };
-	const channel = {
-		call() {},
-		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
-	};
-	const sandboxFetch = async (url) => {
-		if (String(url).includes('/health')) {
-			return {
-				ok: true,
-				json: async () => ({
-					ok: true,
-					serverVersion: '0.4.1',
-					apiVersion: 1,
-					minPluginVersion: '0.3.0',
-					executablePath: 'D:\\Tools\\LyricAlignerServer\\LyricAlignerServer.exe',
-				}),
-			};
-		}
-		return { ok: true, json: async () => ({ ok: true }) };
-	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
-		window: windowObj,
-		channel,
-		console,
-		Blob,
-		Event,
-		AbortController,
-		Response,
-		Headers,
-		URL,
-		DecompressionStream,
-		TextDecoder,
-		TextEncoder,
-		atob,
-		btoa,
-		performance: { now: () => 0 },
-		document: {
-			dispatchEvent() {},
-			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
-		},
-		localStorage: {
-			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
-			setItem: (k, v) => { storage[k] = String(v); },
-			removeItem: (k) => { delete storage[k]; },
-			key: (i) => Object.keys(storage)[i] ?? null,
-			get length() { return Object.keys(storage).length; },
-		},
-		betterncm: {
-			fs: { readFileText: () => '' },
-			app: { exec: (cmd, ele, wait) => execCalls.push({ cmd, ele, wait }) },
-		},
-		fetch: sandboxFetch,
-		setTimeout,
-		clearTimeout,
-		setInterval: () => 1,
-		clearInterval: () => {},
-		legacyNativeCmder: { appendRegisterCall() {} },
-	});
-	const api = windowObj.rnpLyricAlignerBridge;
+test('layer 2: chorus reuse matches across punctuation, whitespace, and case differences and remaps char offsets', async () => {
+	// 1. Chinese punctuation, leading quote, and space shift + non-matching line excluded
+	const zhUpdates = [];
+	const hZh = createHarness();
+	hZh.api.neri.defaultNeriEngine.isReady = () => true;
+	hZh.api.neri.defaultNeriEngine.alignLinePcm = async () => [
+		// Line 0: "“副歌”，出发！" (len 8)
+		// idx 1='副'(10%), idx 2='歌'(15%), idx 5='出'(25%), idx 6='发'(50%)
+		{ start_char: 1, end_char: 2, start_ms: 1000, end_ms: 1400 },
+		{ start_char: 2, end_char: 3, start_ms: 1400, end_ms: 2000 },
+		{ start_char: 5, end_char: 6, start_ms: 2000, end_ms: 3000 },
+		{ start_char: 6, end_char: 7, start_ms: 3000, end_ms: 5000 },
+	];
+	const abortZh = new AbortController();
+	const zhLines = [
+		{ time: 1000, duration: 4000, originalLyric: '“副歌”，出发！' },
+		{ time: 10000, duration: 2000, originalLyric: '副歌 出发' },
+		{ time: 15000, duration: 2000, originalLyric: '副歌 结束' },
+	];
+	await hZh.api.alignLyrics({ songId: '789', lines: zhLines, signal: abortZh.signal, onUpdate: (u) => zhUpdates.push(u) });
+	const initialNonMatchRow = zhUpdates[0].yrc.lyric.split('\n')[2];
 
-	const defaultCmd = api.buildServerLaunchCommand();
-	assert.ok(defaultCmd.includes('%LOCALAPPDATA%\\LyricAlignerServer\\current\\LyricAlignerServer.exe'));
-	assert.ok(defaultCmd.includes('--no-tray'));
-	assert.ok(defaultCmd.includes('--follow-process cloudmusic.exe'));
-	assert.equal(api.tryAutoLaunchServer(), true);
-	assert.equal(execCalls.length, 1);
-	assert.equal(execCalls[0].cmd, defaultCmd);
+	hZh.callbacks.get('audioplayer.onPlayProgress')(789, 1.0);
+	hZh.callbacks.get('audioplayer.onAudioData')({ pts: 1000, data: new Int16Array(48 * 4000 * 2).buffer });
+	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+	abortZh.abort();
 
-	// Heartbeat auto-learns executablePath when unset
-	assert.equal(await api.sendServerHeartbeat(true), true);
-	assert.equal(storage['hubertfa-lyrics-server-exe-path'], 'D:\\Tools\\LyricAlignerServer\\LyricAlignerServer.exe');
-	assert.equal(api.buildServerLaunchCommand(), '"D:\\Tools\\LyricAlignerServer\\LyricAlignerServer.exe" --no-tray --follow-process cloudmusic.exe');
-	assert.equal(api.getConfig().autoLaunchServer, true);
-	assert.equal(api.getConfig().followNcmExit, true);
-	assert.equal(api.getConfig().hideServerTray, true);
+	const zhRealUpdate = zhUpdates.find((u) => !u.source.predicted);
+	assert.ok(zhRealUpdate, 'expected real update after Chinese line 0 alignment');
+	assert.equal(zhRealUpdate.source.name, 'LyricAligner(模型) / LyricAligner(音素)');
+	const zhRows = zhRealUpdate.yrc.lyric.split('\n');
+	assert.equal(zhRows.length, 3);
+	const zhReused = parseYrcWords(zhRows[1]);
+	assert.deepEqual(zhReused, [
+		{ time: 10000, duration: 200, text: '副' },
+		{ time: 10200, duration: 300, text: '歌 ' },
+		{ time: 10500, duration: 500, text: '出' },
+		{ time: 11000, duration: 1000, text: '发' },
+	]);
+	assert.equal(zhRows[2], initialNonMatchRow, 'non-matching lyric line must not reuse template');
+
+	// 2. English case, punctuation, and extra spaces
+	const enUpdates = [];
+	const hEn = createHarness();
+	hEn.api.neri.defaultNeriEngine.isReady = () => true;
+	hEn.api.neri.defaultNeriEngine.alignLinePcm = async () => [
+		// Line 0: "Don't stop, baby!" (len 17)
+		// "Don't" (0..5): 25%, "stop" (6..10): 25%, "baby" (12..16): 50%
+		{ start_char: 0, end_char: 5, start_ms: 1000, end_ms: 2000 },
+		{ start_char: 6, end_char: 10, start_ms: 2000, end_ms: 3000 },
+		{ start_char: 12, end_char: 16, start_ms: 3000, end_ms: 5000 },
+	];
+	const abortEn = new AbortController();
+	const enLines = [
+		{ time: 1000, duration: 4000, originalLyric: "Don't stop, baby!" },
+		{ time: 10000, duration: 2000, originalLyric: "don't  stop baby" },
+	];
+	await hEn.api.alignLyrics({ songId: '789', lines: enLines, signal: abortEn.signal, onUpdate: (u) => enUpdates.push(u) });
+
+	hEn.callbacks.get('audioplayer.onPlayProgress')(789, 1.0);
+	hEn.callbacks.get('audioplayer.onAudioData')({ pts: 1000, data: new Int16Array(48 * 4000 * 2).buffer });
+	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+	abortEn.abort();
+
+	const enRealUpdate = enUpdates.find((u) => !u.source.predicted);
+	assert.ok(enRealUpdate, 'expected real update after English line 0 alignment');
+	assert.equal(enRealUpdate.source.name, 'LyricAligner(模型)');
+	const enRows = enRealUpdate.yrc.lyric.split('\n');
+	assert.equal(enRows.length, 2);
+	const enReused = parseYrcWords(enRows[1]);
+	assert.equal(enReused[0].text, "don't  ");
+	assert.equal(enReused[0].time, 10000);
+	assert.equal(enReused[0].duration, 500);
+	assert.equal(enReused[1].text, 'stop ');
+	assert.equal(enReused[1].time, 10500);
+	assert.equal(enReused[1].duration, 500);
+	const babyParts = enReused.slice(2);
+	assert.equal(babyParts.map((w) => w.text).join(''), 'baby');
+	assert.equal(babyParts[0].time, 11000);
+	const babyEnd = babyParts[babyParts.length - 1].time + babyParts[babyParts.length - 1].duration;
+	assert.equal(babyEnd, 12000);
 });

@@ -1,5 +1,40 @@
 [
   {
+    "version": "1.0.0",
+    "changes": [
+      [
+        "add",
+        "纯单端架构：内置端侧 ONNX WASM 对齐引擎与纯 JS CTC 对齐，无需安装 Python 服务端或 FFmpeg",
+        true
+      ],
+      [
+        "add",
+        "支持在插件内直接下载并切换轻量版（INT8，2.3 MB）与标准版（FP32，7.5 MB）模型，自动走国内 CDN（cdn.jsdmirror.com）与系统 curl 兜底",
+        true
+      ],
+      [
+        "add",
+        "插件端新增分类缓存管理（全部 / 在线 / 本地 / 旧版筛选、搜索、单曲删除与临时缓存清理）",
+        true
+      ],
+      [
+        "optimize",
+        "放宽同歌副歌复用匹配，忽略标点、大小写与空格差异并精确重映射字符偏移",
+        false
+      ],
+      [
+        "optimize",
+        "重构插件模块结构并优化设置页与使用说明文案，明确标注模型权重来源",
+        false
+      ],
+      [
+        "remove",
+        "移除独立 Python 服务端（server/）及对应心跳/自启/同步逻辑",
+        false
+      ]
+    ]
+  },
+  {
     "version": "0.4.4",
     "changes": [
       [

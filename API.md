@@ -4,7 +4,7 @@
 1. 全局 JS Bridge API（`window.rnpLyricAlignerBridge`）
 2. 自定义 DOM 事件（`lyricaligner:*`）
 3. 通用模式（API 拦截）数据结构与 `amllRaw` 双版本协议
-4. 本地对齐服务端 HTTP API（默认 `http://127.0.0.1:19764`）
+4. 端侧 Neri ONNX WASM 引擎接口（`window.rnpLyricAlignerBridge.neri`）
 
 ---
 
@@ -12,9 +12,8 @@
 
 LyricAligner 加载完成后会在全局挂载 `window.rnpLyricAlignerBridge`，并派发 `lyricaligner:ready` 事件。
 
-- `version`：插件语义版本号（当前 `0.4.4`）
+- `version`：插件语义版本号（当前 `1.0.0`）
 - `apiVersion`：协议主版本号（当前 `1`）
-- `minServerVersion`：兼容的最低本地服务端版本
 
 ```js
 function whenLyricAlignerReady(cb) {
@@ -38,7 +37,7 @@ function whenLyricAlignerReady(cb) {
 
 ```ts
 interface BaseEventDetail {
-	version: string;     // 插件版本号，如 "0.4.4"
+	version: string;     // 插件版本号，如 "1.0.0"
 	apiVersion: number;  // API 主版本，当前为 1
 	timestamp: number;   // Date.now() 毫秒时间戳
 }
@@ -69,8 +68,8 @@ interface ConfigChangedDetail extends BaseEventDetail {
 		| 'enSyllables'
 		| 'bestMatchPriority'
 		| 'priorityOrder'
-		| 'prealignNext'
-		| 'endpoint';
+		| 'localOnnxEnabled'
+		| 'localOnnxVariant';
 	value: boolean | string | string[];
 	shouldReloadLyrics: boolean; // 为 true 时建议清空自身歌词缓存并重拉当前歌曲
 	config: PublicConfig;
@@ -89,8 +88,8 @@ interface PublicConfig {
 	priorityOrder: string[];
 	amllEnabled: boolean;
 	crossPlatformEnabled: boolean;
-	prealignNext: boolean;
-	endpoint: string;
+	localOnnxEnabled: boolean;
+	localOnnxVariant: 'int8' | 'fp32';
 }
 ```
 
@@ -98,23 +97,21 @@ interface PublicConfig {
 
 ```js
 document.addEventListener('lyricaligner:config-changed', (event) => {
-	const { key, shouldReloadLyrics } = event.detail || {};
+	const { shouldReloadLyrics } = event.detail || {};
 	if (!shouldReloadLyrics) return;
-	// 1. 清空本插件的内存歌词缓存（避免重新命中旧结果）
 	myLyricCache.clear();
-	// 2. 重新请求当前播放歌曲的歌词接口
 	reloadCurrentTrackLyrics();
 });
 ```
 
 ### 2.3 `lyricaligner:cache-cleared`
 
-本地缓存被清理（手动清除旧版缓存、清空全部缓存、或服务端控制台反向删除同步）时触发。
+本地对齐缓存被清理（按分类清理、单曲删除、清除旧版缓存或清空全部缓存）时触发。
 
 ```ts
 interface CacheClearedDetail extends BaseEventDetail {
-	scope: 'all' | 'legacy' | 'keys';
-	removed?: number;            // scope === 'legacy' 时提供
+	scope: 'all' | 'online' | 'local' | 'legacy' | 'keys';
+	removed?: number;            // scope 为 'online' | 'local' | 'legacy' | 'all' 时可能提供
 	keys?: string[];             // scope === 'keys' 时提供
 	shouldReloadLyrics: boolean; // 固定为 true
 }
@@ -122,7 +119,7 @@ interface CacheClearedDetail extends BaseEventDetail {
 
 ### 2.4 `lyricaligner:lyrics-updated`
 
-`alignLyrics()` 产生新歌词结果时（包括 AMLLDB、QQ QRC、酷狗 KRC、纯前端音素预测、本地模型渐进/最终对齐）触发。
+`alignLyrics()` 产生新歌词结果时（包括 AMLLDB、QQ QRC、酷狗 KRC、纯前端音素预测、端侧 ONNX 模型渐进/最终对齐）触发。
 
 ```ts
 interface LyricsUpdatedDetail extends BaseEventDetail {
@@ -152,7 +149,7 @@ interface LyricPayload {
 	tlyric?: { version?: number; lyric: string };  // 翻译
 	romalrc?: { version?: number; lyric: string }; // 罗马音
 	source?: {
-		name: string;             // 如 "AMLL TTML DB" / "QQ QRC" / "酷狗 KRC" / "LyricAligner(模型)" / "LyricAligner(音素)"
+		name: string;             // 如 "AMLL TTML DB" / "QQ QRC" / "酷狗 KRC" / "LyricAligner(端侧)" / "LyricAligner(模型)" / "LyricAligner(音素)"
 		externalAligner?: boolean;
 		apiIntercepted?: boolean;
 		predicted?: boolean;
@@ -163,8 +160,6 @@ interface LyricPayload {
 ```
 
 ### 3.2 `amllRaw` 同体双版本结构
-
-AMLLDB 来源会同时输出兼容原生与通用插件的标准降级字段（`yrc` / `lrc` / `tlyric` / `romalrc`），并在 `amllRaw` 中保留完整的对唱与多语言翻译信息：
 
 ```ts
 interface AmllRawPayload {
@@ -197,24 +192,20 @@ interface AmllRawPayload {
 | --- | --- | --- |
 | `version` | `string` | 插件版本号 |
 | `apiVersion` | `number` | API 主版本号（`1`） |
-| `minServerVersion` | `string` | 最低兼容服务端版本 |
 | `EVENTS` | `Readonly<Record<string, string>>` | 事件名常量（`READY` / `CONFIG_CHANGED` / `CACHE_CLEARED` / `LYRICS_UPDATED`） |
 | `getConfig()` | `() => PublicConfig` | 读取当前公开配置快照 |
-| `getPriorityOrder()` | `() => string[]` | 获取旧版顺序列表（`['official', 'amll', 'kugou', 'qq', 'aligner']` 的排列） |
+| `getPriorityOrder()` | `() => string[]` | 获取顺序列表（`['official', 'amll', 'kugou', 'qq', 'aligner']` 的排列） |
 | `setPriorityOrder(order)` | `(string[]) => string[]` | 设置顺序并触发 `lyricaligner:config-changed` |
 | `isAutoBestEnabled()` | `() => boolean` | 是否启用「自动使用最佳歌词」 |
 | `getBestMatchPriority()` | `() => 'official' \| 'amll' \| 'qq' \| 'kugou'` | 获取偏好歌词源 |
 | `setBestMatchPriority(val)` | `(string) => void` | 设置偏好歌词源并触发 `lyricaligner:config-changed` |
-| `getCompatibility()` | `() => ServerCompat \| null` | 获取最近一次服务端版本兼容评估结果 |
-| `compareSemver(a, b)` | `(string, string) => -1 \| 0 \| 1` | 语义版本比较工具 |
-| `evaluateServerCompat(data)` | `(object) => ServerCompat` | 评估服务端 `/health` 返回的兼容状态 |
 | `showWelcomeModal(force?)` | `(boolean?) => boolean` | 打开首次使用引导弹窗 |
 
 ### 4.2 逐字对齐与多源解析
 
 | 方法 | 签名 | 说明 |
 | --- | --- | --- |
-| `alignLyrics(opts)` | `({ songId, lines, rawLyrics?, startLineIndex?, signal?, onUpdate? }) => Promise<LyricPayload \| null>` | 统一入口：根据配置执行最佳歌词匹配、纯前端音素预测或本地模型对齐 |
+| `alignLyrics(opts)` | `({ songId, lines, rawLyrics?, startLineIndex?, signal?, onUpdate? }) => Promise<LyricPayload \| null>` | 统一入口：根据配置执行最佳歌词匹配、纯前端音素预测或端侧 ONNX 模型对齐 |
 | `notifyExternalWordLyrics(songId, sourceName?)` | `(string \| number, string?) => void` | 通知 LyricAligner 外部已提供逐字歌词，中止该曲对齐任务 |
 | `fetchAmllTtmlLyrics(songId, opts?)` | `(string \| number, { signal?, fetchImpl?, mirrors?, timeoutMs? }?) => Promise<LyricPayload \| null>` | 查询并解析 AMLL TTML 逐字歌词（附带 `amllRaw`） |
 | `parseTtmlToYrcPayload(ttmlXml)` | `(string) => LyricPayload \| null` | 解析 TTML XML 字符串 |
@@ -224,20 +215,26 @@ interface AmllRawPayload {
 | `fetchQqQrcLyrics(meta, opts?)` | `(TrackMeta, opts?) => Promise<LyricPayload \| null>` | 纯前端搜索并解密 QQ 音乐 QRC 逐字歌词 |
 | `parseQrcToYrcPayload(qrcRaw, opts?)` | `(string, { transText?, romaText? }?) => LyricPayload \| null` | 解析已解密 QRC 文本 |
 | `decryptQrcHex(hexStr)` | `(string) => Promise<string>` | 解密 QQ QRC 十六进制密文（自定义 3DES + zlib） |
+| `des3QrcTransform(data, encrypt?)` | `(Uint8Array, boolean?) => Uint8Array` | QQ QRC 3DES 底层变换 |
+| `bytesToHex(bytes)` | `(Uint8Array) => string` | 字节数组转十六进制字符串 |
 | `scoreWordLyricCandidate(sourceKey, payload, opts?)` | `(string, object, { matchScore? }?) => CandidateScore` | 计算单个逐字候选歌词的质量与高置信度评分 |
 | `selectBestWordLyricCandidate(candidates, opts?)` | `(Array, { preferredSource?, priorityOrder? }?) => Candidate \| null` | 从多源候选中按偏好与评分选出最佳结果 |
+| `resolveBestWordLyric(opts)` | `({ songId, rawLyrics?, hasOfficialYrc?, signal? }) => Promise<Winner \| null>` | 并发检索各歌词源并返回最佳结果（支持早停） |
 | `scoreExternalTrackCandidate(meta, cand)` | `(TrackMeta, object) => number` | 对外部搜索歌曲候选进行标题/歌手/时长打分 |
 | `injectYrcIntoApiResponse(url, data, opts?)` | `(string, object, { allowOverrideOfficial? }?) => { data, modified }` | 将缓存/音素预测逐字时间轴注入歌词接口 JSON |
 | `predictLineAlignment(text, startMs, lengthMs, opts?)` | `(string, number, number, object?) => AlignedChar[]` | 单行纯前端音素加权预测 |
+| `estimateLocalTempos(jobs, lang)` | `(Array, string) => Map<number, number>` | 估算歌曲各行的局部语速（ms/weight） |
+| `calibrateLineWithAudioEnvelope(samples, start, length, spans, sampleRate?)` | `(Int16Array \| Float32Array, number, number, AlignedChar[], number?) => AlignedChar[] \| null` | 使用人声频段能量包络校准预测时间轴 |
+| `splitEnglishWordToSyllables(word)` | `(string) => string[]` | 英文单词音节拆分 |
 | `detectSongLanguage(lines)` | `(Array) => string` | 检测歌曲主要语种 |
-| `isMetadataLyricLine(text, opts?)` | `(string, { idx?, timeMs? }?) => boolean` | 判断是否为作词/作曲等制作署名行 |
+| `isMetadataLyricLine(text, opts?)` | `(string, { idx?, timeMs?, songName?, artist? }?) => boolean` | 判断是否为作词/作曲等制作署名行 |
 | `isRapLine(text, lengthMs)` | `(string, number) => boolean` | 判断是否为高速说唱行 |
 
 ### 4.3 可用性检测
 
 | 方法 | 签名 | 说明 |
 | --- | --- | --- |
-| `checkLyricSourceAvailability(sourceKey, opts?)` | `('official' \| 'amll' \| 'kugou' \| 'qq' \| 'aligner', opts?) => Promise<SourceStatus>` | 检测单个歌词源连通性与延迟 |
+| `checkLyricSourceAvailability(sourceKey, opts?)` | `('official' \| 'amll' \| 'kugou' \| 'qq' \| 'aligner', opts?) => Promise<SourceStatus>` | 检测单个歌词源连通性与延迟或端侧模型状态 |
 | `checkAllLyricSourcesAvailability(opts?)` | `(opts?) => Promise<Record<string, SourceStatus>>` | 并发检测全部 5 个歌词源状态 |
 
 `SourceStatus` 示例：
@@ -246,65 +243,40 @@ interface AmllRawPayload {
 interface SourceStatus {
 	source: string;
 	status: 'ok' | 'warn' | 'off' | 'disabled';
-	label: string;      // 如 "可用 · 142ms" / "仅音素（未连服务）" / "已关闭"
+	label: string;      // 如 "可用 · 142ms" / "端侧模型就绪" / "仅音素预测" / "已关闭"
 	latencyMs?: number;
 	detail?: string;
 }
 ```
 
-### 4.4 缓存与服务端心跳同步
+### 4.4 缓存管理
 
 | 方法 | 签名 | 说明 |
 | --- | --- | --- |
-| `getCacheStats()` | `() => { current: number; legacy: number }` | 统计当前 `v4` 与旧版缓存条目数 |
-| `clearLegacyCache()` | `() => number` | 清除旧版或 `alignVersion` 不匹配的缓存，并触发 `lyricaligner:cache-cleared` |
-| `clearCache()` | `() => void` | 清空全部内存与 `localStorage` 模型缓存，并触发 `lyricaligner:cache-cleared` |
-| `buildPluginCacheSnapshot()` | `() => CachedSong[]` | 构建用于同步到服务端的插件缓存快照 |
-| `syncPluginCacheToServer(opts?)` | `({ force?, ackDeleteSeq? }?) => Promise<boolean>` | 主动将插件缓存快照推送到服务端内存 |
-| `sendServerHeartbeat(force?)` | `(boolean?) => Promise<boolean>` | 向 `/health` 发送心跳并处理反向删除同步 |
+| `getCacheStats()` | `() => { current: number; legacy: number; online: number; local: number; totalSongs: number; totalLines: number; totalBytes: number }` | 统计插件本地缓存分类数量、总行数与字节数 |
+| `listCachedSongs()` | `() => CachedSongItem[]` | 列出所有已缓存歌曲条目（按 `updatedTs` 倒序） |
+| `deleteCachedSong(songKey)` | `(string) => boolean` | 删除单条缓存并触发 `lyricaligner:cache-cleared`（`scope: 'keys'`） |
+| `clearCacheByCategory(category)` | `('all' \| 'online' \| 'local' \| 'legacy') => number` | 按分类清理缓存并触发 `lyricaligner:cache-cleared` |
+| `clearLegacyCache()` | `() => number` | 清除旧版 `timing-v*` 缓存并触发 `lyricaligner:cache-cleared`（`scope: 'legacy'`） |
+| `clearCache()` | `() => void` | 清空全部内存与 `localStorage` 缓存并触发 `lyricaligner:cache-cleared`（`scope: 'all'`） |
 
 ---
 
-## 5. 本地对齐服务端 HTTP API
+## 5. 端侧 Neri ONNX WASM 引擎（`window.rnpLyricAlignerBridge.neri`）
 
-默认监听地址：`http://127.0.0.1:19764`（仅限本机回环）。
-
-### 通用请求头
-
-- `X-LyricAligner-Plugin-Version`: 插件版本（可选，用于兼容检查）
-- `X-LyricAligner-Api-Version`: `1`（可选）
-- `X-RNP-Key`: 对齐接口鉴权令牌（启用鉴权时必传）
-
-### 核心端点
-
-| 方法 | 路径 | 说明 |
+| 成员 | 签名 / 类型 | 说明 |
 | --- | --- | --- |
-| `GET` | `/health` | 健康检查、版本信息、引擎状态及 `pendingCacheDeletes` 反向删除队列 |
-| `GET` | `/api/status` | 获取详细运行状态与插件连接情况 |
-| `GET` / `POST` | `/api/config` | 读取 / 更新服务端配置（如 `engine`、`vocalSeparation`） |
-| `GET` | `/api/models` | 列出已安装模型与下载状态 |
-| `POST` | `/api/models/import` | 导入原版模型压缩包 |
-| `POST` | `/api/models/download` | 下载指定模型 |
-| `POST` | `/api/models/download/cancel` | 取消下载任务 |
-| `POST` | `/api/models/delete` | 删除指定模型 |
-| `POST` | `/api/models/open-dir` | 打开模型目录 |
-| `GET` | `/api/latest-predict` | 获取最近一次音素预测诊断信息 |
-| `GET` | `/api/song-cache` | 读取服务端内存中同步的插件歌词缓存列表 |
-| `POST` | `/api/song-cache/delete` | 队列化删除缓存条目（通过下一次心跳同步回插件清理 `localStorage`） |
-| `POST` | `/api/plugin-cache/sync` | 插件推送 `localStorage` 缓存快照至服务端内存（不落盘 `song_cache.json`） |
-| `POST` | `/predict` | 借用服务端分词/读音能力进行预测（如日文无罗马音时按需调用 SudachiPy） |
-| `POST` | `/line` | 单行本地音频文件强制对齐 |
-| `POST` | `/pcm` | 在线播放 PCM 缓冲流式强制对齐 |
-| `GET` | `/api/update/check` | 检查服务端更新 |
-| `GET` | `/api/update/status` | 查询更新下载/应用进度 |
-| `POST` | `/api/update/apply` | 应用服务端更新 |
-| `POST` | `/api/restart` | 重启本地服务端 |
-
----
-
-## 6. 第三方插件快速接入建议
-
-- **方式 A（轻量接入，推荐给通用歌词插件）**：
-  直接请求网易云 `/api/song/lyric/v1`；当用户开启通用模式时自动获得注入后的 `yrc`。同时监听 `lyricaligner:config-changed` 与 `lyricaligner:cache-cleared`，在 `event.detail.shouldReloadLyrics === true` 时清空本插件内存歌词缓存并重新拉取当前曲目即可实现实时切换。
-- **方式 B（深度接入，支持对唱与渐进对齐）**：
-  通过 `window.rnpLyricAlignerBridge.alignLyrics(...)` 直接获取歌词，并在回调或 `lyricaligner:lyrics-updated` 事件中处理 `payload.yrc` 与 `payload.amllRaw`（若存在且本插件支持对唱）。
+| `defaultNeriEngine` | `NeriEngine` | 全局默认端侧对齐引擎实例（`isReady()`, `configure()`, `alignLinePcm()`, `alignFullAudio()`） |
+| `createNeriEngine(opts?)` | `(object?) => NeriEngine` | 创建独立的端侧对齐引擎实例 |
+| `resampleTo16kMono(pcm, sampleRate, channels)` | `(TypedArray, number, number) => Float32Array` | 将 PCM 重采样并下混为 16 kHz 单声道 Float32 |
+| `computeLogMelWindow(pcm16k)` | `(Float32Array) => Float32Array` | 计算 80×2000 维 HTK Log-Mel 特征窗口 |
+| `parsePronBin(buffer)` | `(ArrayBuffer \| Uint8Array) => PronDict` | 解析 `NPR1`（`nla-pron-v3.bin`）发音表 |
+| `ctcForceAlign(logProbs, units, opts?)` | `(Float32Array, Unit[], object?) => AlignedChar[]` | 标准 CTC Viterbi 强制对齐 |
+| `getLocalOnnxStatus()` | `() => LocalOnnxStatus` | 读取端侧模型加载与缓存状态 |
+| `subscribeLocalOnnxStatus(cb)` | `(fn) => () => void` | 订阅状态变更，返回取消订阅函数 |
+| `refreshLocalOnnxCacheStatus()` | `() => Promise<LocalOnnxStatus>` | 刷新本地目录与 IndexedDB 模型缓存状态 |
+| `importLocalOnnxAsset(kind, arrayBuffer)` | `('model' \| 'pron', ArrayBuffer) => Promise<LocalOnnxStatus>` | 导入 `.onnx` 模型或 `nla-pron-v3.bin` 发音表（双文件齐全且启用时自动初始化） |
+| `initLocalOnnxEngine(opts?)` | `({ forceDownload?, ortUrl?, wasmPaths? }?) => Promise<boolean>` | 初始化 `onnxruntime-web` WASM 推理会话 |
+| `clearLocalOnnxCache()` | `() => Promise<LocalOnnxStatus>` | 清空 IndexedDB 中的模型与发音表缓存并重置引擎 |
+| `decodeAudioTo16kMono(arrayBuffer)` | `(ArrayBuffer \| Uint8Array) => Promise<Float32Array>` | 通过 `AudioContext` 解码完整音频为 16 kHz 单声道 |
+| `buildMirrorDownloadUrls(rawUrl)` | `(string) => string[]` | 为 GitHub / Hugging Face 资源生成国内镜像回退 URL 列表 |

@@ -1,6 +1,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
+const { bundleMain } = require('../scripts/bundle.cjs');
+const MAIN_BUNDLE = bundleMain();
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
@@ -29,7 +31,7 @@ async function replayTrace(traceRelPath, lines, { expectedStarts, forbiddenStart
 	let simNow = 0;
 	const submitted = [];
 	const window = { setTimeout() {}, clearTimeout() {} };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window,
 		channel,
 		localStorage: storage,
@@ -44,24 +46,20 @@ async function replayTrace(traceRelPath, lines, { expectedStarts, forbiddenStart
 			}),
 		},
 		betterncm: { fs: { readFileText: () => 'test-key' } },
-		async fetch(_url, opts) {
-			const buf = Buffer.from(await opts.body.arrayBuffer());
-			const nl = buf.indexOf(10);
-			const meta = JSON.parse(buf.subarray(0, nl).toString('utf8'));
-			const pcmBytes = buf.length - nl - 1;
-			submitted.push({ start: meta.start, length: meta.length, pcmBytes });
-			return {
-				ok: true,
-				status: 200,
-				async json() {
-					return [{ text: meta.text[0], start_ms: meta.start, end_ms: meta.start + meta.length, start_char: 0, end_char: 1 }];
-				},
-			};
-		},
+		fetch: async () => { throw new Error('unexpected fetch'); },
 	});
 
 	const abort = new AbortController();
 	const api = window.rnpLyricAlignerBridge;
+	api.neri.defaultNeriEngine.configure({
+		pronDict: { textToUnits: () => [] },
+		runMel: async () => new Float32Array(0),
+	});
+	api.neri.defaultNeriEngine.isReady = () => true;
+	api.neri.defaultNeriEngine.alignLinePcm = async ({ pcm, lineStartMs, lineLengthMs }) => {
+		submitted.push({ start: lineStartMs, length: lineLengthMs, pcmBytes: pcm.byteLength });
+		return [{ text: 'a', start_ms: lineStartMs, end_ms: lineStartMs + lineLengthMs, start_char: 0, end_char: 1 }];
+	};
 	await api.alignLyrics({ songId: '456', lines, signal: abort.signal });
 
 	const onProgress = callbacks.get('audioplayer.onPlayProgress');
@@ -150,7 +148,7 @@ async function createStreamHarness(lines) {
 		},
 	};
 	const window = { setTimeout() {}, clearTimeout() {} };
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window,
 		channel,
 		localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -165,22 +163,16 @@ async function createStreamHarness(lines) {
 			}),
 		},
 		betterncm: { fs: { readFileText: () => 'test-key' } },
-		async fetch(_url, opts) {
-			const buf = Buffer.from(await opts.body.arrayBuffer());
-			const nl = buf.indexOf(10);
-			const meta = JSON.parse(buf.subarray(0, nl).toString('utf8'));
-			submitted.push({ start: meta.start, length: meta.length });
-			return {
-				ok: true,
-				status: 200,
-				async json() {
-					return [{ text: meta.text[0], start_ms: meta.start, end_ms: meta.start + meta.length, start_char: 0, end_char: 1 }];
-				},
-			};
-		},
+		fetch: async () => { throw new Error('unexpected fetch'); },
 	});
+	const api = window.rnpLyricAlignerBridge;
+	api.neri.defaultNeriEngine.isReady = () => true;
+	api.neri.defaultNeriEngine.alignLinePcm = async ({ lineStartMs, lineLengthMs }) => {
+		submitted.push({ start: lineStartMs, length: lineLengthMs });
+		return [{ text: 'a', start_ms: lineStartMs, end_ms: lineStartMs + lineLengthMs, start_char: 0, end_char: 1 }];
+	};
 	const abort = new AbortController();
-	await window.rnpLyricAlignerBridge.alignLyrics({ songId: '456', lines, signal: abort.signal });
+	await api.alignLyrics({ songId: '456', lines, signal: abort.signal });
 	return {
 		callbacks,
 		submitted,
@@ -267,7 +259,7 @@ test('heartbeat re-enables AudioData when stalled or waiting and avoids [0]/[1] 
 			if (entry) entry.cleared = true;
 		},
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+	vm.runInNewContext(MAIN_BUNDLE, {
 		window,
 		channel,
 		localStorage: { getItem: () => null, setItem() {}, removeItem() {} },

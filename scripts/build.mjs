@@ -1,14 +1,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { bundleMain } = require('./bundle.cjs');
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = path.join(root, 'src');
 const dist = path.join(root, 'dist');
 const files = ['manifest.json', 'main.js', 'preview.webp'];
 
-execFileSync(process.execPath, ['--check', path.join(srcDir, 'main.js')], { stdio: 'inherit' });
+function collectJsFiles(dir) {
+  const result = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      result.push(...collectJsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      result.push(full);
+    }
+  }
+  result.sort();
+  return result;
+}
+
+for (const jsFile of collectJsFiles(srcDir)) {
+  execFileSync(process.execPath, ['--check', jsFile], { stdio: 'inherit' });
+}
 
 fs.mkdirSync(dist, { recursive: true });
 for (const entry of fs.readdirSync(dist)) {
@@ -16,7 +36,12 @@ for (const entry of fs.readdirSync(dist)) {
     fs.rmSync(path.join(dist, entry), { recursive: true, force: true });
   }
 }
-for (const name of files) {
+
+const outMain = path.join(dist, 'main.js');
+fs.writeFileSync(outMain, bundleMain(srcDir), 'utf8');
+execFileSync(process.execPath, ['--check', outMain], { stdio: 'inherit' });
+
+for (const name of ['manifest.json', 'preview.webp']) {
   const src = path.join(srcDir, name);
   if (!fs.existsSync(src)) {
     throw new Error(`Missing required source file: src/${name}`);

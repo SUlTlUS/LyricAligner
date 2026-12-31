@@ -1,15 +1,15 @@
 {
   "name": "lyric-aligner",
-  "version": "0.4.4",
+  "version": "1.0.0",
   "private": true,
-  "description": "BetterNCM word-by-word lyric aligner plugin (frontend phoneme prediction, AMLL TTML DB, optional local HubertFA server).",
+  "description": "BetterNCM standalone word-by-word lyric aligner plugin (on-device Neri ONNX WASM, frontend phoneme prediction, AMLL/QQ/Kugou sources).",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/SUlTlUS/LyricAligner.git"
   },
   "scripts": {
-    "test": "node --test tests/test-pts.cjs tests/test-zero-delay.cjs",
+    "test": "node --test tests/test-pts.cjs tests/test-zero-delay.cjs tests/test-neri.cjs tests/test-cache-manager.cjs",
     "build": "node scripts/build.mjs"
   }
 }

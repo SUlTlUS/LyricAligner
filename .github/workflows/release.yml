@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.3.1); leave empty to read from src/manifest.json'
+        description: 'Release version (e.g. 1.0.0); leave empty to read from src/manifest.json'
         required: false
         default: ''
         type: string
@@ -73,18 +73,17 @@ jobs:
 
               const versionJson = JSON.parse(fs.readFileSync("version.json", "utf8"));
               versionJson.pluginVersion = version;
-              versionJson.serverVersion = version;
               fs.writeFileSync("version.json", JSON.stringify(versionJson, null, 2) + "\n", "utf8");
 
               const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
               pkg.version = version;
               fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n", "utf8");
 
-              const mainPath = "src/main.js";
+              const mainPath = "src/config.js";
               const mainSrc = fs.readFileSync(mainPath, "utf8");
               const verRe = /(const PLUGIN_VERSION = ["\x27])([^"\x27]+)(["\x27])/;
               if (!verRe.test(mainSrc)) {
-                throw new Error("Could not find PLUGIN_VERSION constant in src/main.js");
+                throw new Error("Could not find PLUGIN_VERSION constant in src/config.js");
               }
               fs.writeFileSync(mainPath, mainSrc.replace(verRe, `$1${version}$3`), "utf8");
             }
@@ -148,7 +147,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/manifest.json src/main.js version.json package.json dist/
+          git add src/manifest.json src/config.js src/whats-new.json version.json package.json dist/
           if git diff --cached --quiet; then
             echo "No changes to sync"
           else
@@ -170,110 +169,14 @@ jobs:
           name: release-notes
           path: RELEASE_NOTES.md
 
-  build-server:
-    needs: build-plugin
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.build-plugin.outputs.target_sha }}
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
-      - name: Install dependencies, PyInstaller & Velopack
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r server/requirements.txt sudachipy sudachidict-core Pillow pyinstaller velopack
-
-      - name: Install Velopack CLI (vpk)
-        shell: pwsh
-        run: |
-          if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
-            dotnet tool install -g vpk
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.dotnet\tools"
-
-      - name: Download previous Velopack release for deltas
-        shell: pwsh
-        env:
-          TARGET_VERSION: ${{ needs.build-plugin.outputs.version }}
-        run: |
-          $vpkDir = 'server/dist/velopack'
-          New-Item -ItemType Directory -Path $vpkDir -Force | Out-Null
-          try {
-            vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir $vpkDir
-          } catch {
-            Write-Warning "No previous Velopack release found for delta generation (normal on first Velopack release): $_"
-          }
-          $files = @(Get-ChildItem -LiteralPath $vpkDir -Force -ErrorAction SilentlyContinue)
-          Write-Output "Downloaded files in ${vpkDir}: $(($files | ForEach-Object { $_.Name }) -join ', ')"
-          $targetCore = [version](($env:TARGET_VERSION -replace '^v', '') -split '-', 2)[0]
-          $hasSameOrNewer = $false
-          foreach ($f in $files) {
-            if ($f.Name -match '-(\d+\.\d+\.\d+)(?:[-.]|\.nupkg)') {
-              $fv = [version]$Matches[1]
-              if ($fv -ge $targetCore) {
-                $hasSameOrNewer = $true
-                Write-Warning "File $($f.Name) version $fv >= target $env:TARGET_VERSION; will clear feed."
-                break
-              }
-            }
-            if ($f.Extension -eq '.json') {
-              try {
-                $obj = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-                $items = if ($null -ne $obj.Assets) { @($obj.Assets) } elseif ($obj -is [System.Collections.IEnumerable]) { @($obj) } else { @() }
-                foreach ($a in $items) {
-                  if (-not $a.Version) { continue }
-                  $avCore = [version](([string]$a.Version -replace '^v', '') -split '-', 2)[0]
-                  if ($avCore -ge $targetCore) {
-                    $hasSameOrNewer = $true
-                    Write-Warning "Feed $($f.Name) contains version $($a.Version) >= target $env:TARGET_VERSION; will clear feed."
-                    break
-                  }
-                }
-              } catch {
-                Write-Warning "Could not parse $($f.Name): $_"
-              }
-            }
-            if ($hasSameOrNewer) { break }
-          }
-          if ($hasSameOrNewer) {
-            Get-ChildItem -LiteralPath $vpkDir -Force | Remove-Item -Recurse -Force
-            Write-Output "Cleared $vpkDir for clean same-version rebuild ($env:TARGET_VERSION)."
-          }
-
-      - name: Run server unit tests
-        run: python server/test_engines.py
-
-      - name: Build Velopack packages
-        shell: pwsh
-        run: ./server/build_exe.ps1 -RequireVelopack
-
-      - name: Upload server artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: LyricAlignerServer-win64
-          path: server/dist/velopack/*
-
   publish-release:
-    needs: [build-plugin, build-server]
+    needs: [build-plugin]
     runs-on: ubuntu-latest
     steps:
       - name: Download plugin artifact
         uses: actions/download-artifact@v4
         with:
           name: LyricAligner-plugin
-
-      - name: Download server artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: LyricAlignerServer-win64
-          path: server-assets
 
       - name: Download release notes artifact
         if: ${{ needs.build-plugin.outputs.has_notes == 'true' }}
@@ -291,18 +194,8 @@ jobs:
           TARGET_SHA: ${{ needs.build-plugin.outputs.target_sha }}
           PRERELEASE: ${{ inputs.prerelease || false }}
         run: |
-          shopt -s nullglob
           ASSETS=("$ASSET_NAME")
-          for f in \
-            server-assets/LyricAlignerServer-win-Setup.exe \
-            server-assets/LyricAlignerServer-win-Portable.zip \
-            server-assets/releases.win.json \
-            server-assets/assets.win.json \
-            server-assets/*.nupkg; do
-            [ -f "$f" ] && ASSETS+=("$f")
-          done
-          test -f server-assets/LyricAlignerServer-win-Setup.exe || { echo "Missing LyricAlignerServer-win-Setup.exe" >&2; exit 1; }
-          test -f server-assets/releases.win.json || { echo "Missing releases.win.json" >&2; exit 1; }
+          test -f "$ASSET_NAME" || { echo "Missing $ASSET_NAME" >&2; exit 1; }
           upload_with_retry() {
             local tag="$1"
             shift
