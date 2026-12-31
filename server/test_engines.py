@@ -512,5 +512,156 @@ class HideTrayAndFollowProcessTests(unittest.TestCase):
             self.assertEqual((target / 'config.json').read_text('utf-8'), '{"port": 19765}')
 
 
+class VelopackUpdateTests(unittest.TestCase):
+    def test_sync_system_proxy_env_normalizes_and_preserves_existing(self):
+        import os
+        import server
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch('urllib.request.getproxies', return_value={'http': '127.0.0.1:7897'}):
+                server._sync_system_proxy_env()
+                self.assertEqual(os.environ.get('HTTPS_PROXY'), 'http://127.0.0.1:7897')
+                self.assertEqual(os.environ.get('HTTP_PROXY'), 'http://127.0.0.1:7897')
+
+        with mock.patch.dict(os.environ, {'HTTPS_PROXY': 'http://custom:8888', 'http_proxy': 'http://lower:9999'}, clear=True):
+            with mock.patch('urllib.request.getproxies', return_value={'https': '127.0.0.1:7897', 'http': '127.0.0.1:7897'}):
+                server._sync_system_proxy_env()
+                self.assertEqual(os.environ.get('HTTPS_PROXY'), 'http://custom:8888')
+                self.assertEqual(os.environ.get('http_proxy'), 'http://lower:9999')
+                self.assertNotIn('127.0.0.1:7897', os.environ.values())
+
+    def test_velopack_check_prefers_http_source_and_falls_back_to_github_source(self):
+        import types
+        import server
+
+        calls = []
+
+        class FakeHttpSource:
+            def __init__(self, url):
+                self.url = url
+                calls.append(('HttpSource', url))
+
+        class FakeGithubSource:
+            def __init__(self, url):
+                self.url = url
+                calls.append(('GithubSource', url))
+
+        class FakeManagerOk:
+            def __init__(self, source):
+                self.source = source
+                calls.append(('UpdateManager', type(source).__name__))
+
+            def check_for_updates(self):
+                return {'source': type(self.source).__name__}
+
+        fake_vp_ok = types.SimpleNamespace(
+            HttpSource=FakeHttpSource,
+            GithubSource=FakeGithubSource,
+            UpdateManager=FakeManagerOk,
+        )
+        with mock.patch.object(server, '_sync_system_proxy_env') as sync_mock:
+            mgr, info = server._velopack_check_for_updates(fake_vp_ok)
+            sync_mock.assert_called_once()
+        self.assertIsInstance(mgr.source, FakeHttpSource)
+        self.assertEqual(info, {'source': 'FakeHttpSource'})
+        self.assertEqual(calls[0], ('HttpSource', server.VELOPACK_FEED_URL))
+
+        calls.clear()
+
+        class FakeManagerFallback:
+            def __init__(self, source):
+                self.source = source
+                calls.append(('UpdateManager', type(source).__name__))
+
+            def check_for_updates(self):
+                if isinstance(self.source, FakeHttpSource):
+                    raise RuntimeError('http 404')
+                return {'source': 'github-fallback'}
+
+        fake_vp_fb = types.SimpleNamespace(
+            HttpSource=FakeHttpSource,
+            GithubSource=FakeGithubSource,
+            UpdateManager=FakeManagerFallback,
+        )
+        with mock.patch.object(server, '_sync_system_proxy_env'):
+            mgr, info = server._velopack_check_for_updates(fake_vp_fb)
+        self.assertIsInstance(mgr.source, FakeGithubSource)
+        self.assertEqual(info, {'source': 'github-fallback'})
+        self.assertEqual(calls, [
+            ('HttpSource', server.VELOPACK_FEED_URL),
+            ('UpdateManager', 'FakeHttpSource'),
+            ('GithubSource', f'https://github.com/{server.UPDATE_REPO}'),
+            ('UpdateManager', 'FakeGithubSource'),
+        ])
+
+
+class ModelMirrorTests(unittest.TestCase):
+    def test_build_download_candidates_github_and_hf(self):
+        from model_manager import DOWNLOAD_MIRRORS, build_download_candidates
+
+        gh_url = 'https://github.com/wolfgitpr/HubertFA/releases/download/v0.0.7/1218_hfa_model_new_dict.zip'
+        auto_gh = build_download_candidates(gh_url, 'auto')
+        expected_mirrors = [m for m in DOWNLOAD_MIRRORS if m['prefix']]
+        self.assertEqual(len(auto_gh), len(expected_mirrors) + 1)
+        self.assertEqual(auto_gh[0], ('gh-proxy.org', 'https://gh-proxy.org/' + gh_url))
+        self.assertEqual(auto_gh[-1], ('官方直连', gh_url))
+
+        one_gh = build_download_candidates(gh_url, 'gh-proxy.org')
+        self.assertEqual(one_gh, [('gh-proxy.org', 'https://gh-proxy.org/' + gh_url)])
+
+        direct_gh = build_download_candidates(gh_url, 'direct')
+        self.assertEqual(direct_gh, [('官方直连', gh_url)])
+
+        with self.assertRaises(ValueError):
+            build_download_candidates(gh_url, 'unknown-mirror')
+
+        hf_url = 'https://huggingface.co/org/repo/resolve/main/model.onnx'
+        auto_hf = build_download_candidates(hf_url, 'auto')
+        self.assertEqual(auto_hf, [
+            ('hf-mirror.com', 'https://hf-mirror.com/org/repo/resolve/main/model.onnx'),
+            ('官方直连', hf_url),
+        ])
+        self.assertEqual(build_download_candidates(hf_url, 'direct'), [('官方直连', hf_url)])
+
+    def test_download_worker_falls_back_to_next_candidate(self):
+        import io
+        from model_manager import ModelManager
+
+        attempted = []
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {'Content-Length': str(len(data))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=20):
+            attempted.append(req.full_url)
+            if len(attempted) == 1:
+                raise OSError('mirror timeout')
+            return _FakeResp(b'onnx-bytes')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = ModelManager(Path(tmp))
+            dest = mgr.target_dirs['vocal']
+            cands = [
+                ('gh-proxy.org', 'https://gh-proxy.org/https://github.com/a/b/c.onnx'),
+                ('官方直连', 'https://github.com/a/b/c.onnx'),
+            ]
+            with mock.patch('model_manager.urllib.request.urlopen', side_effect=fake_urlopen):
+                mgr._download_worker(dest, cands, 'c.onnx')
+
+            self.assertEqual(len(attempted), 2)
+            state = mgr.download_state()
+            self.assertEqual(state['status'], 'done')
+            self.assertEqual(state['mirror'], '官方直连')
+            self.assertEqual((dest / 'c.onnx').read_bytes(), b'onnx-bytes')
+
+
 if __name__ == '__main__':
     unittest.main()

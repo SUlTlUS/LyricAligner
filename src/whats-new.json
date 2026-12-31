@@ -1,5 +1,20 @@
 [
   {
+    "version": "0.4.4",
+    "changes": [
+      [
+        "fix",
+        "修复 Velopack 应用内增量更新报 HTTP 404 及未读取 Windows 系统代理的问题：显式使用 HttpSource 并自动同步系统代理环境变量（失败回退 GithubSource）",
+        true
+      ],
+      [
+        "add",
+        "模型下载新增国内镜像加速线路（gh-proxy.org / gh-proxy.com / hk.gh-proxy.com / ghproxy.net 及 Hugging Face hf-mirror.com），支持自动优先国内加速并失败回退直连",
+        true
+      ]
+    ]
+  },
+  {
     "version": "0.4.3",
     "changes": [
       [

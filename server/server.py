@@ -96,8 +96,8 @@ VERSION_MANIFEST_PATH = (
 
 def _load_version_manifest():
     defaults = {
-        'pluginVersion': '0.4.3',
-        'serverVersion': '0.4.3',
+        'pluginVersion': '0.4.4',
+        'serverVersion': '0.4.4',
         'apiVersion': 1,
         'minServerVersion': '0.3.0',
         'minPluginVersion': '0.3.0',
@@ -116,7 +116,7 @@ def _load_version_manifest():
 
 
 _VERSION_MANIFEST = _load_version_manifest()
-SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.3')).strip() or '0.4.3'
+SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.4')).strip() or '0.4.4'
 PLUGIN_VERSION = SERVER_VERSION
 API_VERSION = int(_VERSION_MANIFEST.get('apiVersion', 1) or 1)
 MIN_PLUGIN_VERSION = str(_VERSION_MANIFEST.get('minPluginVersion', '0.3.0')).strip() or '0.3.0'
@@ -521,6 +521,49 @@ def _get_update_status():
         }
 
 
+def _normalize_proxy_url(raw_url):
+    val = str(raw_url or '').strip()
+    if not val:
+        return ''
+    if '://' not in val:
+        val = f'http://{val}'
+    return val
+
+
+def _sync_system_proxy_env():
+    """Sync OS/registry proxy settings into env vars for Rust/ureq-based Velopack."""
+    try:
+        proxies = urllib.request.getproxies() or {}
+    except Exception:
+        return
+    if not isinstance(proxies, dict):
+        return
+    try:
+        if not os.environ.get('HTTPS_PROXY') and not os.environ.get('https_proxy'):
+            https_proxy = _normalize_proxy_url(proxies.get('https') or proxies.get('http'))
+            if https_proxy:
+                os.environ['HTTPS_PROXY'] = https_proxy
+        if not os.environ.get('HTTP_PROXY') and not os.environ.get('http_proxy'):
+            http_proxy = _normalize_proxy_url(proxies.get('http') or proxies.get('https'))
+            if http_proxy:
+                os.environ['HTTP_PROXY'] = http_proxy
+    except Exception:
+        pass
+
+
+def _velopack_check_for_updates(vp_mod):
+    _sync_system_proxy_env()
+    source = vp_mod.HttpSource(VELOPACK_FEED_URL) if hasattr(vp_mod, 'HttpSource') else VELOPACK_FEED_URL
+    mgr = vp_mod.UpdateManager(source)
+    try:
+        return mgr, mgr.check_for_updates()
+    except Exception:
+        if not hasattr(vp_mod, 'GithubSource'):
+            raise
+        fb_mgr = vp_mod.UpdateManager(vp_mod.GithubSource(f'https://github.com/{UPDATE_REPO}'))
+        return fb_mgr, fb_mgr.check_for_updates()
+
+
 def _start_self_update():
     if not IS_FROZEN:
         return 400, {'ok': False, 'error': '源码运行模式不支持一键覆盖更新，请使用 git pull 或下载安装包'}
@@ -542,8 +585,7 @@ def _start_self_update():
         def _vp_worker():
             try:
                 import velopack as _vp
-                mgr = _vp.UpdateManager(VELOPACK_FEED_URL)
-                upd_info = mgr.check_for_updates()
+                mgr, upd_info = _velopack_check_for_updates(_vp)
                 if upd_info is None:
                     with _UPDATE_LOCK:
                         _UPDATE_STATE.update({
@@ -1445,6 +1487,7 @@ class Handler(BaseHTTPRequestHandler):
                     preset_id=str(payload.get('presetId', '')),
                     url=str(payload.get('url', '')),
                     filename=str(payload.get('filename', '')),
+                    mirror=str(payload.get('mirror', 'auto')),
                 )
                 return self.reply(200, {'ok': True, 'download': state})
             except Exception as error:

@@ -20,6 +20,20 @@ ALLOWED_DOWNLOAD_HOSTS = {
     'huggingface.co',
     'hf-mirror.com',
 }
+GITHUB_DOWNLOAD_HOSTS = {
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+}
+DOWNLOAD_MIRRORS = [
+    {'id': 'auto', 'label': '自动（优先国内加速，失败回退直连）', 'prefix': ''},
+    {'id': 'gh-proxy.org', 'label': '国内镜像 · gh-proxy.org', 'prefix': 'https://gh-proxy.org/'},
+    {'id': 'gh-proxy.com', 'label': '国内镜像 · gh-proxy.com', 'prefix': 'https://gh-proxy.com/'},
+    {'id': 'hk.gh-proxy.com', 'label': '国内镜像 · hk.gh-proxy.com', 'prefix': 'https://hk.gh-proxy.com/'},
+    {'id': 'ghproxy.net', 'label': '国内镜像 · ghproxy.net', 'prefix': 'https://ghproxy.net/'},
+    {'id': 'direct', 'label': '官方直连（不使用国内代理）', 'prefix': ''},
+]
+_MIRROR_MAP = {m['id']: m for m in DOWNLOAD_MIRRORS}
 MAX_IMPORT_BYTES = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GB
 CHUNK_SIZE = 256 * 1024
 
@@ -97,6 +111,32 @@ def validate_download_url(url: str) -> str:
     if host not in ALLOWED_DOWNLOAD_HOSTS:
         raise ValueError(f'不允许的下载域名：{host or "空"}')
     return urllib.parse.urlunparse(parsed)
+
+
+def build_download_candidates(safe_url: str, mirror_id: str = 'auto') -> list:
+    mid = str(mirror_id or '').strip() or 'auto'
+    if mid not in _MIRROR_MAP:
+        raise ValueError('未知下载线路')
+    parsed = urllib.parse.urlparse(safe_url)
+    host = (parsed.hostname or '').lower()
+
+    if host in GITHUB_DOWNLOAD_HOSTS:
+        if mid == 'direct':
+            return [('官方直连', safe_url)]
+        if mid == 'auto':
+            out = [(m['id'], m['prefix'] + safe_url) for m in DOWNLOAD_MIRRORS if m['prefix']]
+            out.append(('官方直连', safe_url))
+            return out
+        m = _MIRROR_MAP[mid]
+        return [(m['id'], m['prefix'] + safe_url)]
+
+    if host == 'huggingface.co':
+        if mid == 'direct':
+            return [('官方直连', safe_url)]
+        hf_mirror_url = urllib.parse.urlunparse(parsed._replace(netloc='hf-mirror.com'))
+        return [('hf-mirror.com', hf_mirror_url), ('官方直连', safe_url)]
+
+    return [('直连', safe_url)]
 
 
 def _is_safe_member_name(name: str) -> bool:
@@ -182,6 +222,7 @@ class ModelManager:
             'presetId': '',
             'target': '',
             'filename': '',
+            'mirror': '',
             'downloadedBytes': 0,
             'totalBytes': 0,
             'percent': 0.0,
@@ -238,6 +279,7 @@ class ModelManager:
         return {
             'presets': presets,
             'targets': targets,
+            'mirrors': [{'id': m['id'], 'label': m['label']} for m in DOWNLOAD_MIRRORS],
             'download': self.download_state(),
         }
 
@@ -290,7 +332,7 @@ class ModelManager:
                 pass
             raise
 
-    def start_download(self, target='', preset_id='', url='', filename='') -> dict:
+    def start_download(self, target='', preset_id='', url='', filename='', mirror='auto') -> dict:
         preset = None
         if preset_id:
             preset = next((p for p in MODEL_PRESETS if p['id'] == preset_id), None)
@@ -302,6 +344,7 @@ class ModelManager:
 
         dest_dir = self._resolve_target(target)
         safe_url = validate_download_url(url)
+        candidates = build_download_candidates(safe_url, mirror)
         if not filename:
             filename = Path(urllib.parse.urlparse(safe_url).path).name
         safe_name = validate_filename(filename, ALLOWED_UPLOAD_EXTS)
@@ -315,6 +358,7 @@ class ModelManager:
                 'presetId': preset_id or '',
                 'target': target,
                 'filename': safe_name,
+                'mirror': candidates[0][0],
                 'downloadedBytes': 0,
                 'totalBytes': 0,
                 'percent': 0.0,
@@ -324,71 +368,91 @@ class ModelManager:
             }
             thread = threading.Thread(
                 target=self._download_worker,
-                args=(dest_dir, safe_url, safe_name),
+                args=(dest_dir, candidates, safe_name),
                 daemon=True,
             )
             self._thread = thread
             thread.start()
             return dict(self._dl)
 
-    def _download_worker(self, dest_dir: Path, url: str, filename: str):
+    def _download_worker(self, dest_dir: Path, candidates: list, filename: str):
         is_archive = bool(_match_ext(filename, ALLOWED_ARCHIVE_EXTS))
         part_path = dest_dir / f'.dl-{filename}.part'
         final_path = dest_dir / filename
-        t0 = time.monotonic()
-        downloaded = 0
-        try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'LyricAligner/0.3.0'})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                total = int(resp.headers.get('Content-Length') or 0)
-                with self._lock:
-                    self._dl['totalBytes'] = total
-                with open(part_path, 'wb') as out:
-                    while True:
-                        if self._cancel_event.is_set():
-                            raise InterruptedError('已取消')
-                        chunk = resp.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        downloaded += len(chunk)
-                        elapsed = max(0.05, time.monotonic() - t0)
-                        pct = (downloaded / total * 100.0) if total > 0 else 0.0
-                        with self._lock:
-                            self._dl['downloadedBytes'] = downloaded
-                            self._dl['percent'] = round(min(99.9, pct), 1)
-                            self._dl['speedKbps'] = round((downloaded / 1024.0) / elapsed, 1)
-
-            os.replace(part_path, final_path)
-            extracted = []
-            if is_archive:
-                with self._lock:
-                    self._dl['status'] = 'extracting'
-                extracted = _safe_extract_archive(final_path, dest_dir)
+        last_err = None
+        for cand_label, cand_url in candidates:
+            if self._cancel_event.is_set():
                 try:
-                    final_path.unlink(missing_ok=True)
+                    part_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+                with self._lock:
+                    self._dl['status'] = 'cancelled'
+                    self._dl['error'] = '下载已取消'
+                return
+            t0 = time.monotonic()
+            downloaded = 0
             with self._lock:
-                self._dl['status'] = 'done'
-                self._dl['percent'] = 100.0
-                self._dl['extracted'] = extracted
-        except InterruptedError:
+                self._dl['mirror'] = cand_label
+                self._dl['downloadedBytes'] = 0
+                self._dl['totalBytes'] = 0
+                self._dl['percent'] = 0.0
+                self._dl['speedKbps'] = 0.0
             try:
-                part_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            with self._lock:
-                self._dl['status'] = 'cancelled'
-                self._dl['error'] = '下载已取消'
-        except Exception as err:
-            try:
-                part_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            with self._lock:
-                self._dl['status'] = 'error'
-                self._dl['error'] = str(err)[:180]
+                req = urllib.request.Request(cand_url, headers={'User-Agent': 'LyricAligner/0.3.0'})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    total = int(resp.headers.get('Content-Length') or 0)
+                    with self._lock:
+                        self._dl['totalBytes'] = total
+                    with open(part_path, 'wb') as out:
+                        while True:
+                            if self._cancel_event.is_set():
+                                raise InterruptedError('已取消')
+                            chunk = resp.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            elapsed = max(0.05, time.monotonic() - t0)
+                            pct = (downloaded / total * 100.0) if total > 0 else 0.0
+                            with self._lock:
+                                self._dl['downloadedBytes'] = downloaded
+                                self._dl['percent'] = round(min(99.9, pct), 1)
+                                self._dl['speedKbps'] = round((downloaded / 1024.0) / elapsed, 1)
+
+                os.replace(part_path, final_path)
+                extracted = []
+                if is_archive:
+                    with self._lock:
+                        self._dl['status'] = 'extracting'
+                    extracted = _safe_extract_archive(final_path, dest_dir)
+                    try:
+                        final_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                with self._lock:
+                    self._dl['status'] = 'done'
+                    self._dl['percent'] = 100.0
+                    self._dl['extracted'] = extracted
+                return
+            except InterruptedError:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                with self._lock:
+                    self._dl['status'] = 'cancelled'
+                    self._dl['error'] = '下载已取消'
+                return
+            except Exception as err:
+                last_err = err
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        with self._lock:
+            self._dl['status'] = 'error'
+            self._dl['error'] = str(last_err)[:180] if last_err is not None else '所有下载线路均失败'
 
     def cancel_download(self) -> dict:
         self._cancel_event.set()

@@ -349,7 +349,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(v4Keys.length, 1);
 	const envelope = JSON.parse(storage[v4Keys[0]]);
 	assert.equal(envelope.version, 'v4');
-	assert.equal(envelope.pluginVersion, '0.4.3');
+	assert.equal(envelope.pluginVersion, '0.4.4');
 	assert.equal(envelope.alignVersion, '2');
 	assert.equal(typeof envelope.updatedAt, 'number');
 	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v4 save');
@@ -796,7 +796,7 @@ test('API interception injects YRC on fetch when enabled and passes through when
 
 test('version compatibility checks handle semver, API range, and legacy server', () => {
 	const { api } = createHarness();
-	assert.equal(api.version, '0.4.3');
+	assert.equal(api.version, '0.4.4');
 	assert.equal(api.apiVersion, 1);
 	assert.equal(api.minServerVersion, '0.3.0');
 	assert.equal(api.compareSemver('0.3.0', '0.3.0'), 0);

@@ -1069,6 +1069,12 @@ a:hover { text-decoration: underline; }
 
       <div class="mm-section">
         <div class="eng-title">2. 官方模型一键下载</div>
+        <div class="mm-row">
+          <span class="kpi-meta" style="white-space:nowrap;">下载线路</span>
+          <select class="eng-select" id="dlMirrorSelect" style="flex:1;min-width:200px;">
+            <option value="auto">自动（优先国内加速，失败回退直连）</option>
+          </select>
+        </div>
         <div class="mm-progress" id="dlProgressBox">
           <div class="eng-row">
             <span class="kpi-meta" id="dlProgressText">—</span>
@@ -1077,7 +1083,7 @@ a:hover { text-decoration: underline; }
           <div class="mm-bar"><div id="dlProgressFill"></div></div>
         </div>
         <div id="modelPresetsList" style="display:flex;flex-direction:column;gap:8px;"></div>
-        <div class="eng-desc" style="margin-top:4px;">自定义官方链接下载（仅允许 https:// GitHub / Hugging Face 域名）：</div>
+        <div class="eng-desc" style="margin-top:4px;">自定义官方链接下载（仅允许 https:// GitHub / Hugging Face 域名；所选国内线路会同时加速 GitHub 与 Hugging Face / hf-mirror.com）：</div>
         <div class="mm-row">
           <select class="eng-select" id="customDlTarget">
             <option value="vocal">人声分离</option>
@@ -1798,7 +1804,8 @@ const updateDownloadProgress = (dl) => {
   if (st === 'downloading') {
     const speedMb = ((Number(dl.speedKbps) || 0) / 1024).toFixed(2);
     const totalStr = dl.totalBytes > 0 ? ` / ${fmtSize(dl.totalBytes)}` : '';
-    txt.textContent = `正在下载 ${dl.filename}：${fmtSize(dl.downloadedBytes)}${totalStr}（${dl.percent}% · ${speedMb} MB/s）`;
+    const mirrorTag = dl.mirror ? `[${dl.mirror}] ` : '';
+    txt.textContent = `正在下载 ${mirrorTag}${dl.filename}：${fmtSize(dl.downloadedBytes)}${totalStr}（${dl.percent}% · ${speedMb} MB/s）`;
   } else if (st === 'extracting') {
     txt.textContent = `正在安全解压 ${dl.filename}…`;
   } else if (st === 'done') {
@@ -1818,6 +1825,29 @@ const updateDownloadProgress = (dl) => {
 };
 
 const renderModelsState = (data) => {
+  const mirrorSel = $('dlMirrorSelect');
+  if (mirrorSel && Array.isArray(data.mirrors) && data.mirrors.length) {
+    let saved = 'auto';
+    try { saved = localStorage.getItem('la_dl_mirror') || 'auto'; } catch (_) {}
+    const current = mirrorSel.value && mirrorSel.dataset.loaded === '1' ? mirrorSel.value : saved;
+    mirrorSel.innerHTML = '';
+    for (const m of data.mirrors) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.label;
+      mirrorSel.appendChild(opt);
+    }
+    const valid = data.mirrors.some((m) => m.id === current);
+    mirrorSel.value = valid ? current : 'auto';
+    mirrorSel.dataset.loaded = '1';
+    if (mirrorSel.dataset.bound !== '1') {
+      mirrorSel.dataset.bound = '1';
+      mirrorSel.addEventListener('change', () => {
+        try { localStorage.setItem('la_dl_mirror', mirrorSel.value); } catch (_) {}
+      });
+    }
+  }
+
   const presetsEl = $('modelPresetsList');
   presetsEl.innerHTML = '';
   for (const p of (data.presets || [])) {
@@ -1924,11 +1954,16 @@ const fetchModelsState = async () => {
 };
 
 const startModelDownload = async (payload) => {
+  const mirrorSel = $('dlMirrorSelect');
+  const body = {
+    ...payload,
+    mirror: payload.mirror || (mirrorSel ? mirrorSel.value : 'auto'),
+  };
   try {
     const res = await fetch('/api/models/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     });
     const data = await res.json();
     if (!res.ok) {
