@@ -165,7 +165,7 @@ UPDATE_REPO = 'SUlTlUS/LyricAligner'
 UPDATE_API_URL = f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest'
 UPDATE_WEB_LATEST_URL = f'https://github.com/{UPDATE_REPO}/releases/latest'
 UPDATE_RAW_BASE_URL = f'https://raw.githubusercontent.com/{UPDATE_REPO}'
-VELOPACK_FEED_URL = f'https://github.com/{UPDATE_REPO}/releases/latest/download'
+VELOPACK_FEED_URL = f'https://github.com/{UPDATE_REPO}/releases/latest/download/'
 _UPDATE_ALLOWED_HOSTS = {
     'github.com',
     'objects.githubusercontent.com',

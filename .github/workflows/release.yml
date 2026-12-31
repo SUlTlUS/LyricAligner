@@ -324,9 +324,16 @@ jobs:
           }
           if gh release view "$TAG" >/dev/null 2>&1; then
             upload_with_retry "$TAG" "${ASSETS[@]}"
-            if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
-              gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+            EDIT_ARGS=(--draft=false)
+            if [ "$PRERELEASE" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--latest)
             fi
+            if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
+              EDIT_ARGS+=(--notes-file RELEASE_NOTES.md)
+            fi
+            gh release edit "$TAG" "${EDIT_ARGS[@]}"
           else
             ARGS=(--title "$TAG" --target "$TARGET_SHA")
             if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
