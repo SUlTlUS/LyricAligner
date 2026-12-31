@@ -920,6 +920,14 @@ a:hover { text-decoration: underline; }
             <input type="number" id="portInput" min="1024" max="65535" step="1" value="19764" class="eng-select" style="width:110px;">
             <button class="btn xs" id="savePortBtn" type="button">保存端口</button>
             <button class="btn primary xs" id="restartPortBtn" type="button">保存并重启</button>
+            <button class="btn xs" id="shutdownServerBtn" type="button">退出服务端</button>
+          </div>
+          <div class="eng-row" style="margin-top:8px;">
+            <div>
+              <div class="eng-title">隐藏系统托盘图标</div>
+              <div class="eng-desc">静默后台运行不占托盘（重启服务端生效）</div>
+            </div>
+            <label class="sw"><input type="checkbox" id="hideTrayToggle"><span class="sw-slider"></span></label>
           </div>
         </div>
       </div>
@@ -1959,6 +1967,7 @@ const renderEngineConfig = (data) => {
   $('primaryEngineSelect').value = cfg.primarySingingEngine || 'hubertfa';
   $('fallbackEngineSelect').value = cfg.fallbackEngine || 'sherpa';
   $('vocalSepToggle').checked = Boolean(cfg.vocalSeparation);
+  if ($('hideTrayToggle')) $('hideTrayToggle').checked = Boolean(cfg.hideTrayIcon);
   if ($('portInput') && document.activeElement !== $('portInput')) {
     $('portInput').value = String(data.configuredPort || cfg.port || data.port || 19764);
   }
@@ -2018,6 +2027,17 @@ document.querySelectorAll('#engineModePills .eng-btn').forEach((btn) => {
 $('primaryEngineSelect').addEventListener('change', (e) => saveEngineConfig({ primarySingingEngine: e.target.value }));
 $('fallbackEngineSelect').addEventListener('change', (e) => saveEngineConfig({ fallbackEngine: e.target.value }));
 $('vocalSepToggle').addEventListener('change', (e) => saveEngineConfig({ vocalSeparation: e.target.checked }));
+if ($('hideTrayToggle')) $('hideTrayToggle').addEventListener('change', (e) => saveEngineConfig({ hideTrayIcon: e.target.checked }));
+if ($('shutdownServerBtn')) $('shutdownServerBtn').addEventListener('click', async () => {
+  const btn = $('shutdownServerBtn');
+  btn.disabled = true;
+  try {
+    await fetch('/api/shutdown', { method: 'POST' });
+    $('portMetaText').textContent = '服务端已退出';
+  } catch (_) {
+    btn.disabled = false;
+  }
+});
 $('vocalModelSelect').addEventListener('change', (e) => saveEngineConfig({ vocalModel: e.target.value }));
 $('savePortBtn').addEventListener('click', () => {
   const port = parseInt($('portInput').value, 10);

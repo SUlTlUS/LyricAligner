@@ -21,6 +21,7 @@ DEFAULT_CONFIG = {
     'autoFallbackMultilingual': True,
     'autoFallbackRap': True,
     'fallbackEngine': 'sherpa',
+    'hideTrayIcon': False,
 }
 
 VALID_ENGINES = ('auto', 'hubertfa', 'sofa', 'sherpa', 'whisperx')
@@ -267,6 +268,8 @@ class EngineManager:
             self._config['autoFallbackMultilingual'] = bool(patch['autoFallbackMultilingual'])
         if 'autoFallbackRap' in patch:
             self._config['autoFallbackRap'] = bool(patch['autoFallbackRap'])
+        if 'hideTrayIcon' in patch:
+            self._config['hideTrayIcon'] = bool(patch['hideTrayIcon'])
 
     def _save_config_locked(self):
         try:

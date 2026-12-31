@@ -349,7 +349,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(v4Keys.length, 1);
 	const envelope = JSON.parse(storage[v4Keys[0]]);
 	assert.equal(envelope.version, 'v4');
-	assert.equal(envelope.pluginVersion, '0.4.1');
+	assert.equal(envelope.pluginVersion, '0.4.2');
 	assert.equal(envelope.alignVersion, '2');
 	assert.equal(typeof envelope.updatedAt, 'number');
 	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v4 save');
@@ -796,7 +796,7 @@ test('API interception injects YRC on fetch when enabled and passes through when
 
 test('version compatibility checks handle semver, API range, and legacy server', () => {
 	const { api } = createHarness();
-	assert.equal(api.version, '0.4.1');
+	assert.equal(api.version, '0.4.2');
 	assert.equal(api.apiVersion, 1);
 	assert.equal(api.minServerVersion, '0.3.0');
 	assert.equal(api.compareSemver('0.3.0', '0.3.0'), 0);
@@ -2752,4 +2752,88 @@ test('phoneme prediction upgrades: pause separation, tail concentration, stress/
 		flatNoise[i] = Math.round(Math.sin((2 * Math.PI * 1000 * i) / sr) * 8000);
 	}
 	assert.equal(h.api.calibrateLineWithAudioEnvelope(flatNoise, 10000, 3000, base, sr), null);
+});
+
+test('server auto-launch command, hide-tray, follow-process, and executablePath auto-learning', async () => {
+	const execCalls = [];
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-auto-launch-server'] = 'true';
+	storage['hubertfa-lyrics-hide-server-tray'] = 'true';
+	storage['hubertfa-lyrics-follow-ncm-exit'] = 'true';
+	const windowObj = { setTimeout, clearTimeout };
+	const store = { getState: () => ({ playing: {} }), subscribe() {} };
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	const sandboxFetch = async (url) => {
+		if (String(url).includes('/health')) {
+			return {
+				ok: true,
+				json: async () => ({
+					ok: true,
+					serverVersion: '0.4.1',
+					apiVersion: 1,
+					minPluginVersion: '0.3.0',
+					executablePath: 'D:\\Tools\\LyricAlignerServer\\LyricAlignerServer.exe',
+				}),
+			};
+		}
+		return { ok: true, json: async () => ({ ok: true }) };
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: {
+			fs: { readFileText: () => '' },
+			app: { exec: (cmd, ele, wait) => execCalls.push({ cmd, ele, wait }) },
+		},
+		fetch: sandboxFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+
+	const defaultCmd = api.buildServerLaunchCommand();
+	assert.ok(defaultCmd.includes('%LOCALAPPDATA%\\LyricAlignerServer\\current\\LyricAlignerServer.exe'));
+	assert.ok(defaultCmd.includes('--no-tray'));
+	assert.ok(defaultCmd.includes('--follow-process cloudmusic.exe'));
+	assert.equal(api.tryAutoLaunchServer(), true);
+	assert.equal(execCalls.length, 1);
+	assert.equal(execCalls[0].cmd, defaultCmd);
+
+	// Heartbeat auto-learns executablePath when unset
+	assert.equal(await api.sendServerHeartbeat(true), true);
+	assert.equal(storage['hubertfa-lyrics-server-exe-path'], 'D:\\Tools\\LyricAlignerServer\\LyricAlignerServer.exe');
+	assert.equal(api.buildServerLaunchCommand(), '"D:\\Tools\\LyricAlignerServer\\LyricAlignerServer.exe" --no-tray --follow-process cloudmusic.exe');
+	assert.equal(api.getConfig().autoLaunchServer, true);
+	assert.equal(api.getConfig().followNcmExit, true);
+	assert.equal(api.getConfig().hideServerTray, true);
 });

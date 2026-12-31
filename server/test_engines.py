@@ -471,5 +471,25 @@ class EnglishSyllableTests(unittest.TestCase):
         self.assertEqual(single, [(0, 5, 'night', ['en/n', 'en/ay', 'en/t'])])
 
 
+class HideTrayAndFollowProcessTests(unittest.TestCase):
+    def test_hide_tray_config_persists_and_cli_parses_follow_process(self):
+        import tempfile
+        from pathlib import Path
+        from engines import EngineManager
+        import align_runtime
+        import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = EngineManager(Path(tmp), align_runtime)
+            self.assertFalse(mgr.get_config()['hideTrayIcon'])
+            mgr.update_config({'hideTrayIcon': True})
+            mgr2 = EngineManager(Path(tmp), align_runtime)
+            self.assertTrue(mgr2.get_config()['hideTrayIcon'])
+
+        args = server._parse_cli_args(['--no-tray', '--follow-process', 'cloudmusic.exe'])
+        self.assertTrue(args.no_tray)
+        self.assertEqual(args.follow_process, 'cloudmusic.exe')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -64,8 +64,8 @@ VERSION_MANIFEST_PATH = (
 
 def _load_version_manifest():
     defaults = {
-        'pluginVersion': '0.4.1',
-        'serverVersion': '0.4.1',
+        'pluginVersion': '0.4.2',
+        'serverVersion': '0.4.2',
         'apiVersion': 1,
         'minServerVersion': '0.3.0',
         'minPluginVersion': '0.3.0',
@@ -84,7 +84,7 @@ def _load_version_manifest():
 
 
 _VERSION_MANIFEST = _load_version_manifest()
-SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.1')).strip() or '0.4.1'
+SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.2')).strip() or '0.4.2'
 PLUGIN_VERSION = SERVER_VERSION
 API_VERSION = int(_VERSION_MANIFEST.get('apiVersion', 1) or 1)
 MIN_PLUGIN_VERSION = str(_VERSION_MANIFEST.get('minPluginVersion', '0.3.0')).strip() or '0.3.0'
@@ -122,6 +122,86 @@ PORT = _resolve_startup_port()
 _ACTIVE_SERVER = None
 _ACTIVE_TRAY_HWND = None
 _ACTIVE_NO_TRAY = False
+_ACTIVE_FOLLOW_PROCESS = ''
+
+
+def _request_graceful_exit():
+    if _ACTIVE_TRAY_HWND and sys.platform == 'win32':
+        try:
+            import ctypes
+            ctypes.windll.user32.PostMessageW(_ACTIVE_TRAY_HWND, 0x0010, 0, 0)  # WM_CLOSE
+            return
+        except Exception:
+            pass
+    if _ACTIVE_SERVER is not None:
+        threading.Thread(target=_ACTIVE_SERVER.shutdown, daemon=True).start()
+
+
+def _is_process_running(exe_name: str) -> bool:
+    target = str(exe_name or '').strip().lower()
+    if not target:
+        return True
+    if sys.platform != 'win32':
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', wintypes.DWORD),
+                ('cntUsage', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD),
+                ('th32DefaultHeapID', ctypes.c_size_t),
+                ('th32ModuleID', wintypes.DWORD),
+                ('cntThreads', wintypes.DWORD),
+                ('th32ParentProcessID', wintypes.DWORD),
+                ('pcPriClassBase', wintypes.LONG),
+                ('dwFlags', wintypes.DWORD),
+                ('szExeFile', wintypes.WCHAR * 260),
+            ]
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == INVALID_HANDLE_VALUE or not snap:
+            return True
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == target:
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return False
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return True
+
+
+def _start_process_watcher(exe_name: str):
+    target = str(exe_name or '').strip()
+    if not target:
+        return
+
+    def _watch():
+        missing = 0
+        # Give target process time to settle on startup.
+        time.sleep(5)
+        while True:
+            if _is_process_running(target):
+                missing = 0
+            else:
+                missing += 1
+                if missing >= 2:
+                    _request_graceful_exit()
+                    return
+            time.sleep(5)
+
+    threading.Thread(target=_watch, daemon=True, name='follow-process-watcher').start()
 
 
 def _trigger_restart(target_port):
@@ -131,8 +211,10 @@ def _trigger_restart(target_port):
             cmd = [sys.executable, '--port', str(target_port)]
         else:
             cmd = [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), '--port', str(target_port)]
-        if _ACTIVE_NO_TRAY:
+        if _ACTIVE_NO_TRAY or engine_manager.get_config().get('hideTrayIcon', False):
             cmd.append('--no-tray')
+        if _ACTIVE_FOLLOW_PROCESS:
+            cmd.extend(['--follow-process', _ACTIVE_FOLLOW_PROCESS])
         flags = 0
         if sys.platform == 'win32':
             flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
@@ -145,18 +227,7 @@ def _trigger_restart(target_port):
             )
         except Exception:
             pass
-        if _ACTIVE_TRAY_HWND and sys.platform == 'win32':
-            try:
-                import ctypes
-                ctypes.windll.user32.PostMessageW(_ACTIVE_TRAY_HWND, 0x0010, 0, 0)  # WM_CLOSE
-                return
-            except Exception:
-                pass
-        if _ACTIVE_SERVER is not None:
-            try:
-                _ACTIVE_SERVER.shutdown()
-            except Exception:
-                pass
+        _request_graceful_exit()
 
     threading.Thread(target=_do, daemon=True).start()
 
@@ -1246,7 +1317,9 @@ class Handler(BaseHTTPRequestHandler):
                 'apiVersion': API_VERSION,
                 'minPluginVersion': MIN_PLUGIN_VERSION,
                 'alignVersion': ALIGN_VERSION,
-                'capabilities': ['line', 'pcm', 'predict', 'songCache', 'pluginCacheSync', 'config', 'vocalSeparation'],
+                'executablePath': sys.executable if IS_FROZEN else '',
+                'hideTrayIcon': bool(engine_manager.get_config().get('hideTrayIcon', False)),
+                'capabilities': ['line', 'pcm', 'predict', 'songCache', 'pluginCacheSync', 'config', 'vocalSeparation', 'shutdown'],
             }
             with _STATS_LOCK:
                 if _CACHE_DELETE_SEQ > _CACHE_DELETE_ACK_SEQ:
@@ -1400,6 +1473,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except Exception as error:
                 return self.reply(422, {'error': str(error)[:160]})
+
+        if post_path == '/api/shutdown':
+            if not (self._is_same_origin_ui() or self._is_authorized()):
+                return self.reply(403, {'error': 'forbidden'})
+            self.reply(200, {'ok': True, 'shuttingDown': True})
+            threading.Timer(0.15, _request_graceful_exit).start()
+            return
 
         if self.path == '/api/config':
             if not (self._is_same_origin_ui() or self._is_authorized()):
@@ -1701,6 +1781,7 @@ def _parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(description='LyricAligner local alignment server')
     parser.add_argument('--no-tray', action='store_true', help='Disable Windows system tray icon')
     parser.add_argument('--port', type=int, default=None, help='Port to bind on 127.0.0.1 (1024-65535)')
+    parser.add_argument('--follow-process', type=str, default='', help='Exit automatically when target process exits')
     # Ignore Velopack lifecycle flags such as --veloapp-firstrun / --veloapp-updated.
     args, _unknown = parser.parse_known_args(argv)
     return args
@@ -1728,8 +1809,9 @@ if __name__ == '__main__':
         args = _parse_cli_args()
 
         PORT = _resolve_startup_port(args.port)
-        _ACTIVE_NO_TRAY = bool(args.no_tray)
-        use_tray = (sys.platform == 'win32') and (not args.no_tray)
+        _ACTIVE_NO_TRAY = bool(args.no_tray or engine_manager.get_config().get('hideTrayIcon', False))
+        _ACTIVE_FOLLOW_PROCESS = str(args.follow_process or '').strip()
+        use_tray = (sys.platform == 'win32') and (not _ACTIVE_NO_TRAY)
         if _is_existing_server_running(PORT):
             if use_tray:
                 try:
@@ -1740,6 +1822,8 @@ if __name__ == '__main__':
         with ThreadingHTTPServer(('127.0.0.1', PORT), Handler) as server:
             _ACTIVE_SERVER = server
             (ROOT / 'rnp.key').write_text(TOKEN, 'ascii')
+            if _ACTIVE_FOLLOW_PROCESS:
+                _start_process_watcher(_ACTIVE_FOLLOW_PROCESS)
             if use_tray:
                 import tray
                 server_thread = threading.Thread(target=server.serve_forever, daemon=True)

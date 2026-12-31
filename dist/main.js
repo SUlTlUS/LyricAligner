@@ -380,7 +380,7 @@
 		return '';
 	};
 
-	const PLUGIN_VERSION = '0.4.1';
+	const PLUGIN_VERSION = '0.4.2';
 	const API_VERSION = 1;
 	const MIN_SERVER_VERSION = '0.3.0';
 	const MIN_API_VERSION = 1;
@@ -513,6 +513,10 @@
 	const crossPlatformEnabled = () => readSetting('cross-platform-enabled', 'true') !== 'false';
 	const autoBestLyricsEnabled = () => readSetting('auto-best-lyrics', 'true') !== 'false';
 	const enSyllablesEnabled = () => true;
+	const autoLaunchServerEnabled = () => readSetting('auto-launch-server', 'false') === 'true';
+	const followNcmExitEnabled = () => readSetting('follow-ncm-exit', 'true') !== 'false';
+	const hideServerTrayEnabled = () => readSetting('hide-server-tray', 'false') === 'true';
+	const getServerExePath = () => String(readSetting('server-exe-path', '') || '').trim();
 	const LA_EVENTS = Object.freeze({
 		READY: 'lyricaligner:ready',
 		CONFIG_CHANGED: 'lyricaligner:config-changed',
@@ -529,6 +533,9 @@
 		amllEnabled: amllEnabled(),
 		crossPlatformEnabled: crossPlatformEnabled(),
 		prealignNext: prealignNextEnabled(),
+		autoLaunchServer: autoLaunchServerEnabled(),
+		followNcmExit: followNcmExitEnabled(),
+		hideServerTray: hideServerTrayEnabled(),
 		endpoint: getEndpoint(),
 	});
 	const emitLyricAlignerEvent = (name, detail = {}) => {
@@ -5063,6 +5070,36 @@
 
 	const SERVER_HEARTBEAT_INTERVAL_MS = 25000;
 	let lastHeartbeatAt = 0;
+	let lastAutoLaunchAt = 0;
+
+	const buildServerLaunchCommand = () => {
+		const args = [];
+		if (hideServerTrayEnabled()) args.push('--no-tray');
+		if (followNcmExitEnabled()) args.push('--follow-process', 'cloudmusic.exe');
+		const argsStr = args.length ? ` ${args.join(' ')}` : '';
+		const exePath = getServerExePath();
+		if (exePath) {
+			return `"${exePath}"${argsStr}`;
+		}
+		return `cmd /c start "" /b "%LOCALAPPDATA%\\LyricAlignerServer\\current\\LyricAlignerServer.exe"${argsStr}`;
+	};
+
+	const tryAutoLaunchServer = ({ force = false } = {}) => {
+		if (!force && !autoLaunchServerEnabled()) return false;
+		if (!isEnabled()) return false;
+		const now = Date.now();
+		if (!force && lastAutoLaunchAt > 0 && now - lastAutoLaunchAt < 60000) return false;
+		if (typeof betterncm === 'undefined' || typeof betterncm?.app?.exec !== 'function') return false;
+		const cmd = buildServerLaunchCommand();
+		lastAutoLaunchAt = now;
+		try {
+			betterncm.app.exec(cmd, false, true);
+			showStatus('正在自动启动本地对齐服务端…');
+			return true;
+		} catch (_) {
+			return false;
+		}
+	};
 
 	const sendServerHeartbeat = async (force = false) => {
 		if (!isEnabled()) return false;
@@ -5076,6 +5113,9 @@
 			if (!res || !res.ok) return false;
 			const data = await res.json();
 			lastServerCompat = evaluateServerCompat(data);
+			if (typeof data?.executablePath === 'string' && /\.exe$/i.test(data.executablePath.trim()) && !getServerExePath()) {
+				writeSetting('server-exe-path', data.executablePath.trim());
+			}
 			const pending = data?.pendingCacheDeletes;
 			if (pending && Number(pending.seq) > 0) {
 				try {
@@ -5154,6 +5194,8 @@
 		getCacheStats,
 		buildPluginCacheSnapshot,
 		syncPluginCacheToServer,
+		buildServerLaunchCommand,
+		tryAutoLaunchServer,
 		clearCache: () => {
 			stopStream();
 			cancelPrealign();
@@ -5191,7 +5233,13 @@
 
 	if (typeof plugin !== 'undefined' && typeof window?.setTimeout === 'function') {
 		window.setTimeout(() => {
-			sendServerHeartbeat(true);
+			sendServerHeartbeat(true).then((ok) => {
+				if (!ok && autoLaunchServerEnabled()) {
+					if (tryAutoLaunchServer()) {
+						window.setTimeout(() => sendServerHeartbeat(true), 2500);
+					}
+				}
+			});
 		}, 1500);
 		if (typeof window?.setInterval === 'function') {
 			window.setInterval(() => {
@@ -5817,6 +5865,61 @@
 			const vocalCheckbox = vocalCard.querySelector('input[type="checkbox"]');
 			serverGroup.appendChild(vocalCard);
 
+			serverGroup.appendChild(makeToggleCard(
+				'随网易云自动启动服务端',
+				'启动网易云音乐且检测到本地服务未运行时自动拉起（默认探测 Velopack 安装路径）。',
+				autoLaunchServerEnabled(),
+				(checked) => {
+					writeSetting('auto-launch-server', checked);
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'autoLaunchServer',
+						value: Boolean(checked),
+						shouldReloadLyrics: false,
+						config: getPublicConfig(),
+					});
+					if (checked) {
+						sendServerHeartbeat(true).then((ok) => {
+							if (!ok && tryAutoLaunchServer({ force: true })) {
+								window.setTimeout(() => probeHealth(), 2500);
+							}
+						});
+					}
+				}
+			));
+
+			serverGroup.appendChild(makeToggleCard(
+				'随网易云退出自动关闭服务端',
+				'由插件关联启动时传入 --follow-process cloudmusic.exe，网易云退出后自动结束服务端进程。',
+				followNcmExitEnabled(),
+				(checked) => {
+					writeSetting('follow-ncm-exit', checked);
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'followNcmExit',
+						value: Boolean(checked),
+						shouldReloadLyrics: false,
+						config: getPublicConfig(),
+					});
+				}
+			));
+
+			const hideTrayCard = makeToggleCard(
+				'隐藏服务端托盘图标',
+				'静默后台运行不占系统托盘（关联启动即时生效；已运行服务重启后生效）。',
+				hideServerTrayEnabled(),
+				(checked) => {
+					writeSetting('hide-server-tray', checked);
+					pushServerConfig({ hideTrayIcon: Boolean(checked) });
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'hideServerTray',
+						value: Boolean(checked),
+						shouldReloadLyrics: false,
+						config: getPublicConfig(),
+					});
+				}
+			);
+			const hideTrayCheckbox = hideTrayCard.querySelector('input[type="checkbox"]');
+			serverGroup.appendChild(hideTrayCard);
+
 			// Collapsible server connection advanced settings
 			const details = document.createElement('details');
 			details.className = 'hfa-details';
@@ -5861,7 +5964,32 @@
 			});
 			keyLabel.appendChild(keyInput);
 
-			advBody.append(endpointLabel, keyLabel);
+			const exeLabel = document.createElement('label');
+			exeLabel.className = 'hfa-field';
+			exeLabel.textContent = '服务端程序路径（留空自动探测默认安装路径）';
+			const exeInput = document.createElement('input');
+			exeInput.type = 'text';
+			exeInput.className = 'hfa-input';
+			exeInput.value = getServerExePath();
+			exeInput.placeholder = '%LOCALAPPDATA%\\LyricAlignerServer\\current\\LyricAlignerServer.exe';
+			exeInput.addEventListener('change', () => {
+				writeSetting('server-exe-path', exeInput.value.trim());
+			});
+			exeLabel.appendChild(exeInput);
+
+			const launchBtn = document.createElement('button');
+			launchBtn.type = 'button';
+			launchBtn.className = 'hfa-btn';
+			launchBtn.textContent = '立即启动服务端';
+			launchBtn.addEventListener('click', () => {
+				if (tryAutoLaunchServer({ force: true })) {
+					window.setTimeout(() => probeHealth(), 2500);
+				} else {
+					showStatus('无法启动服务端，请检查程序路径');
+				}
+			});
+
+			advBody.append(endpointLabel, keyLabel, exeLabel, launchBtn);
 			details.append(summary, advBody);
 			serverGroup.appendChild(details);
 
@@ -5898,6 +6026,7 @@
 								if (!c) return;
 								engineSelect.value = c.engine || 'auto';
 								if (vocalCheckbox) vocalCheckbox.checked = Boolean(c.vocalSeparation);
+								if (hideTrayCheckbox && typeof c.hideTrayIcon === 'boolean') hideTrayCheckbox.checked = c.hideTrayIcon;
 							})
 							.catch(() => {});
 					})
