@@ -512,7 +512,7 @@
 	const amllEnabled = () => readSetting('amll-enabled', 'true') !== 'false';
 	const crossPlatformEnabled = () => readSetting('cross-platform-enabled', 'true') !== 'false';
 	const autoBestLyricsEnabled = () => readSetting('auto-best-lyrics', 'true') !== 'false';
-	const enSyllablesEnabled = () => readSetting('en-syllables', 'true') !== 'false';
+	const enSyllablesEnabled = () => true;
 	const LA_EVENTS = Object.freeze({
 		READY: 'lyricaligner:ready',
 		CONFIG_CHANGED: 'lyricaligner:config-changed',
@@ -5606,23 +5606,6 @@
 			});
 			bestMatchCard.append(bestMatchBody, bestMatchSelect);
 			pluginGroup.appendChild(bestMatchCard);
-
-			pluginGroup.appendChild(makeToggleCard(
-				'英文按音节对齐',
-				'将多音节英文单词拆分为音节逐段高亮（同时作用于音素预测与本地模型对齐）。',
-				enSyllablesEnabled(),
-				(checked) => {
-					writeSetting('en-syllables', checked);
-					songYrcCache.clear();
-					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
-						key: 'enSyllables',
-						value: Boolean(checked),
-						shouldReloadLyrics: true,
-						config: getPublicConfig(),
-					});
-					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
-				}
-			));
 
 			// Lyric source availability card (replaces legacy manual priority list)
 			const prioCard = document.createElement('div');

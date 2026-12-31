@@ -4,7 +4,7 @@
     "changes": [
       [
         "add",
-        "新增「英文按音节对齐」开关（默认开启），前后端同步支持英文多音节词逐音节高亮（HubertFA 服务端升级至 ALIGN_VERSION=3）",
+        "默认启用英文按音节对齐，前后端同步支持英文多音节词逐音节高亮（HubertFA 服务端升级至 ALIGN_VERSION=3）",
         true
       ],
       [
