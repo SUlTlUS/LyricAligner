@@ -64,8 +64,8 @@ VERSION_MANIFEST_PATH = (
 
 def _load_version_manifest():
     defaults = {
-        'pluginVersion': '0.3.0',
-        'serverVersion': '0.3.0',
+        'pluginVersion': '0.4.0',
+        'serverVersion': '0.4.0',
         'apiVersion': 1,
         'minServerVersion': '0.3.0',
         'minPluginVersion': '0.3.0',
@@ -84,7 +84,7 @@ def _load_version_manifest():
 
 
 _VERSION_MANIFEST = _load_version_manifest()
-SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.3.0')).strip() or '0.3.0'
+SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.0')).strip() or '0.4.0'
 PLUGIN_VERSION = SERVER_VERSION
 API_VERSION = int(_VERSION_MANIFEST.get('apiVersion', 1) or 1)
 MIN_PLUGIN_VERSION = str(_VERSION_MANIFEST.get('minPluginVersion', '0.3.0')).strip() or '0.3.0'
@@ -779,33 +779,13 @@ def _normalize_tokens(result):
 
 
 def _load_song_caches():
-    try:
-        if not SONG_CACHE_PATH.is_file():
-            return
-        raw = json.loads(SONG_CACHE_PATH.read_text('utf-8'))
-        if not isinstance(raw, list):
-            return
-        for entry in raw[:MAX_SONG_CACHES]:
-            if not isinstance(entry, dict):
-                continue
-            key = _sanitize_meta_str(entry.get('songKey', ''), 160)
-            if not key or not isinstance(entry.get('lines'), list):
-                continue
-            _SONG_CACHES[key] = entry
-    except Exception:
-        pass
+    # Server no longer persists song_cache.json; cache lives in plugin localStorage.
+    return
 
 
 def _save_song_caches_locked():
-    try:
-        tmp = SONG_CACHE_PATH.with_suffix('.tmp')
-        tmp.write_text(
-            json.dumps(list(_SONG_CACHES.values()), ensure_ascii=False, separators=(',', ':')),
-            'utf-8',
-        )
-        os.replace(tmp, SONG_CACHE_PATH)
-    except Exception:
-        pass
+    # Server no longer persists song_cache.json; cache lives in plugin localStorage.
+    return
 
 
 def _derive_song_meta(job, streaming, lang):
@@ -964,7 +944,9 @@ def _song_cache_summaries_locked():
     return out
 
 
-_load_song_caches()
+_CACHE_DELETE_SEQ = 0
+_CACHE_DELETE_ACK_SEQ = 0
+_PENDING_CACHE_DELETES = {'all': False, 'keys': []}
 _LATEST_PREDICT = {
     'id': 0,
     'time': '',
@@ -1257,15 +1239,23 @@ class Handler(BaseHTTPRequestHandler):
             av = (qs.get('apiVersion') or [''])[0] or self.headers.get('X-LyricAligner-Api-Version', '')
             if pv or av:
                 _record_client_info(pv, av)
-            return self.reply(200, {
+            payload = {
                 'ok': True,
                 'version': SERVER_VERSION,
                 'serverVersion': SERVER_VERSION,
                 'apiVersion': API_VERSION,
                 'minPluginVersion': MIN_PLUGIN_VERSION,
                 'alignVersion': ALIGN_VERSION,
-                'capabilities': ['line', 'pcm', 'predict', 'songCache', 'config', 'vocalSeparation'],
-            })
+                'capabilities': ['line', 'pcm', 'predict', 'songCache', 'pluginCacheSync', 'config', 'vocalSeparation'],
+            }
+            with _STATS_LOCK:
+                if _CACHE_DELETE_SEQ > _CACHE_DELETE_ACK_SEQ:
+                    payload['pendingCacheDeletes'] = {
+                        'seq': _CACHE_DELETE_SEQ,
+                        'all': bool(_PENDING_CACHE_DELETES['all']),
+                        'keys': list(_PENDING_CACHE_DELETES['keys']),
+                    }
+            return self.reply(200, payload)
         if path == '/api/status':
             return self.reply(200, _status_payload())
         if path == '/api/config':
@@ -1435,17 +1425,88 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < size <= 16384:
                     raise ValueError()
                 payload = json.loads(self.rfile.read(size))
+                global _CACHE_DELETE_SEQ
                 with _STATS_LOCK:
+                    _CACHE_DELETE_SEQ += 1
                     if payload.get('all'):
                         _SONG_CACHES.clear()
+                        _PENDING_CACHE_DELETES['all'] = True
+                        _PENDING_CACHE_DELETES['keys'] = []
                     else:
                         key = str(payload.get('songKey', ''))
                         if key in _SONG_CACHES:
                             del _SONG_CACHES[key]
-                    _save_song_caches_locked()
+                        if key and not _PENDING_CACHE_DELETES['all'] and key not in _PENDING_CACHE_DELETES['keys']:
+                            _PENDING_CACHE_DELETES['keys'].append(key)
                     remaining = len(_SONG_CACHES)
                 return self.reply(200, {'ok': True, 'remaining': remaining})
             except Exception:
+                return self.reply(422, {'error': 'invalid input'})
+
+        if self.path == '/api/plugin-cache/sync':
+            if not self._is_authorized():
+                return self.reply(403, {'error': 'forbidden'})
+            try:
+                size = int(self.headers['Content-Length'])
+                if not 0 < size <= 2097152:
+                    raise ValueError()
+                body = self.rfile.read(size)
+                if len(body) != size:
+                    raise ValueError()
+                payload = json.loads(body)
+                raw_songs = payload.get('songs')
+                if not isinstance(raw_songs, list):
+                    raise ValueError()
+                ack_seq = int(payload.get('ackDeleteSeq') or 0)
+                global _CACHE_DELETE_ACK_SEQ
+                with _STATS_LOCK:
+                    if ack_seq > 0 and ack_seq >= _CACHE_DELETE_SEQ:
+                        _CACHE_DELETE_ACK_SEQ = max(_CACHE_DELETE_ACK_SEQ, ack_seq)
+                        _PENDING_CACHE_DELETES['all'] = False
+                        _PENDING_CACHE_DELETES['keys'] = []
+                    _SONG_CACHES.clear()
+                    for item in raw_songs[:MAX_SONG_CACHES]:
+                        if not isinstance(item, dict):
+                            continue
+                        key = _sanitize_meta_str(item.get('songKey', ''), 200)
+                        if not key:
+                            continue
+                        raw_lines = item.get('lines') if isinstance(item.get('lines'), list) else []
+                        clean_lines = []
+                        for ln in raw_lines[:400]:
+                            if not isinstance(ln, dict):
+                                continue
+                            tokens = _normalize_tokens(ln.get('tokens'))
+                            clean_lines.append({
+                                'idx': int(ln.get('idx', ln.get('lineIdx', 0)) or 0),
+                                'start': int(ln.get('start', ln.get('startMs', 0)) or 0),
+                                'length': int(ln.get('length', max(0, int(ln.get('endMs', 0) or 0) - int(ln.get('startMs', 0) or 0))) or 0),
+                                'text': _sanitize_meta_str(ln.get('text', ''), 300),
+                                'tokens': tokens,
+                            })
+                        updated_ts = int(item.get('updatedTs') or 0)
+                        updated_at = _sanitize_meta_str(item.get('updatedAt', ''), 32)
+                        if not updated_at and updated_ts > 0:
+                            updated_at = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(updated_ts))
+                        mode = 'local' if item.get('mode') == 'local' else 'online'
+                        raw_id = _sanitize_meta_str(item.get('songId', ''), 64)
+                        _SONG_CACHES[key] = {
+                            'songKey': key,
+                            'songId': raw_id,
+                            'songName': _sanitize_meta_str(item.get('songName', ''), 120) or (f'歌曲 {raw_id}' if raw_id else key),
+                            'artist': _sanitize_meta_str(item.get('artist', ''), 120),
+                            'mode': mode,
+                            'lang': _sanitize_meta_str(item.get('lang', 'auto'), 16) or 'auto',
+                            'alignVersion': _sanitize_meta_str(item.get('alignVersion', ''), 32) or ALIGN_VERSION,
+                            'totalLines': max(int(item.get('totalLines') or 0), len(clean_lines)),
+                            'updatedAt': updated_at,
+                            'updatedTs': updated_ts,
+                            'lines': clean_lines,
+                        }
+                    count = len(_SONG_CACHES)
+                return self.reply(200, {'ok': True, 'count': count})
+            except Exception as error:
+                self.log_error('plugin-cache sync error: %s', type(error).__name__)
                 return self.reply(422, {'error': 'invalid input'})
 
         if self.path == '/api/song-cache':
@@ -1599,17 +1660,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000
             _sync_active_predict_line(start, text, result=result, lang=lang, elapsed_ms=elapsed_ms)
-            if result:
-                meta = _derive_song_meta(job, streaming, lang)
-                raw_line_idx = job.get('lineIdx')
-                line_idx = int(raw_line_idx) if isinstance(raw_line_idx, int) and raw_line_idx >= 0 else -1
-                _record_song_line(meta, {
-                    'idx': line_idx,
-                    'start': start,
-                    'length': length,
-                    'text': text,
-                    'tokens': _normalize_tokens(result),
-                })
             _record_event(self.path, lang, text, len(result), elapsed_ms, 200, engine=used_engine, vocal_sep=vocal_used)
         except Exception as error:
             self.log_error('Skipped line: %s', type(error).__name__)

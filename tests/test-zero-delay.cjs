@@ -10,6 +10,7 @@ function createHarness({ playing, playingList, readLocal, fetchImpl, initialStor
 		setItem(k, v) { this[k] = v; },
 		removeItem(k) { delete this[k]; },
 	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
 	if (initialStorage) Object.assign(storage, initialStorage);
 	const callbacks = new Map();
 	const timers = [];
@@ -81,7 +82,7 @@ test('layer 1: phoneme-weighted prediction emits immediately without persisting 
 	assert.equal(updates.length, 1);
 	assert.equal(updates[0].source.predicted, true);
 	assert.equal(updates[0].source.name, 'LyricAligner(音素)');
-	assert.equal(Object.keys(h.storage).length, 0, 'predicted timings must never be persisted');
+	assert.equal(Object.keys(h.storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-')).length, 0, 'predicted timings must never be persisted');
 
 	const rows = updates[0].yrc.lyric.split('\n');
 	assert.equal(rows.length, 2);
@@ -238,6 +239,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 		setItem(k, v) { this[k] = v; },
 		removeItem(k) { delete this[k]; },
 	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
 	// Seed legacy v3 cache for song 789 (old timing) and another song 999 (must remain untouched)
 	storage['hubertfa-lyrics-timing-v3-789-old'] = JSON.stringify({
 		version: 'v3',
@@ -289,7 +291,10 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 				}),
 			},
 			betterncm: { fs: { readFileText: () => 'test-key' } },
-			fetch: async () => {
+			fetch: async (url) => {
+				if (String(url).includes('/api/plugin-cache/sync')) {
+					return { ok: true, status: 200, async json() { return { ok: true }; } };
+				}
 				fetchCount += 1;
 				return {
 					ok: true,
@@ -344,7 +349,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(v4Keys.length, 1);
 	const envelope = JSON.parse(storage[v4Keys[0]]);
 	assert.equal(envelope.version, 'v4');
-	assert.equal(envelope.pluginVersion, '0.3.0');
+	assert.equal(envelope.pluginVersion, '0.4.0');
 	assert.equal(envelope.alignVersion, '2');
 	assert.equal(typeof envelope.updatedAt, 'number');
 	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v4 save');
@@ -791,7 +796,7 @@ test('API interception injects YRC on fetch when enabled and passes through when
 
 test('version compatibility checks handle semver, API range, and legacy server', () => {
 	const { api } = createHarness();
-	assert.equal(api.version, '0.3.0');
+	assert.equal(api.version, '0.4.0');
 	assert.equal(api.apiVersion, 1);
 	assert.equal(api.minServerVersion, '0.3.0');
 	assert.equal(api.compareSemver('0.3.0', '0.3.0'), 0);
@@ -806,7 +811,7 @@ test('version compatibility checks handle semver, API range, and legacy server',
 	assert.equal(srvOld.compatible, false);
 	assert.equal(srvOld.level, 'incompatible');
 
-	const pluginOld = api.evaluateServerCompat({ serverVersion: '0.4.0', apiVersion: 1, minPluginVersion: '0.4.0' });
+	const pluginOld = api.evaluateServerCompat({ serverVersion: '0.5.0', apiVersion: 1, minPluginVersion: '0.5.0' });
 	assert.equal(pluginOld.compatible, false);
 	assert.equal(pluginOld.level, 'incompatible');
 
@@ -989,6 +994,7 @@ test('AMLL TTML parser and API interception prioritize Official > AMLL > LyricAl
 		});
 		storage['hubertfa-lyrics-intercept-api'] = 'true';
 		storage['hubertfa-lyrics-amll-enabled'] = 'true';
+		storage['hubertfa-lyrics-auto-best-lyrics'] = 'false';
 		const windowObj = {
 			fetch: origFetch,
 			setTimeout() { return 0; },
@@ -1098,6 +1104,7 @@ test('user-configurable priority order overrides default Official > AMLL > Lyric
 	});
 	storage['hubertfa-lyrics-intercept-api'] = 'true';
 	storage['hubertfa-lyrics-amll-enabled'] = 'true';
+	storage['hubertfa-lyrics-auto-best-lyrics'] = 'false';
 	const origFetch = async (url) => {
 		if (String(url).includes('.ttml')) {
 			amllFetches += 1;
@@ -1289,9 +1296,13 @@ test('AMLL TTML duet downgrade merges alternating lines chronologically and pres
 	for (let i = 1; i < altWords.length; i += 1) {
 		assert.ok(altWords[i].time >= altWords[i - 1].time, 'merged words must be chronological');
 	}
-	assert.equal(alt.amllMetaComplete, undefined, 'LA payload must remain without amllMetaComplete');
+	assert.equal(alt.amllMetaComplete, undefined, 'standard LA fields must remain downgraded without amllMetaComplete');
+	assert.ok(alt.amllRaw, 'standard payload must include amllRaw dual-version field');
+	assert.equal(alt.amllRaw.lrc.lyric.split('\n').length, 2, 'amllRaw must preserve separate duet lines');
+	assert.equal(alt.amllRaw.amllMetaComplete, true);
+	assert.deepEqual(Array.from(alt.amllRaw.duetTimes), [47267]);
 
-	// Raw AMLL output mode preserves original duet lines, agent metadata, and multi-language translations
+	// Dual-version output preserves original duet lines, agent metadata, and multi-language translations inside amllRaw
 	const rawAltTtml = `<tt><head><metadata>
 		<ttm:agent type="person" xml:id="v1"/>
 		<ttm:agent type="person" xml:id="v2"/>
@@ -1299,6 +1310,15 @@ test('AMLL TTML duet downgrade merges alternating lines chronologically and pres
 		<p begin="47.267" end="51.676" ttm:agent="v2"><span begin="47.267" end="47.451">绛</span><span begin="47.451" end="47.622">唇</span><span begin="47.674" end="48.075">点</span> <span begin="49.554" end="49.746">拂</span><span begin="49.763" end="49.924">红</span><span begin="49.924" end="50.396">纱</span><span begin="50.396" end="50.706">向</span><span begin="50.706" end="50.985">御</span><span begin="50.985" end="51.263">殿</span><span begin="51.263" end="51.676">前</span><span ttm:role="x-translation" xml:lang="zh-Hans">简体</span><span ttm:role="x-translation" xml:lang="ja">日本語</span></p>
 		<p begin="47.267" end="51.676" ttm:agent="v1"><span begin="48.286" end="48.661">柳</span><span begin="48.661" end="48.822">眉</span><span begin="48.822" end="48.996">凝</span><span begin="48.996" end="49.388">烟</span></p>
 	</div></body></tt>`;
+	const dual = api.parseTtmlToYrcPayload(rawAltTtml);
+	assert.equal(dual.lrc.lyric.split('\n').length, 1, 'standard view must downgrade alternating duet');
+	assert.equal(dual.amllRaw.lrc.lyric.split('\n').length, 2, 'amllRaw view must preserve duet lines');
+	assert.equal(dual.amllRaw.amllMetaComplete, true);
+	assert.deepEqual(Array.from(dual.amllRaw.duetTimes), [47267]);
+	assert.equal(JSON.stringify(dual.amllRaw.duetEntries), JSON.stringify([{ time: 47267, text: '柳眉凝烟' }]));
+	assert.equal(dual.amllRaw.tlyricByLang['zh-Hans'], '[00:47.267]简体');
+	assert.equal(dual.amllRaw.tlyricByLang['ja'], '[00:47.267]日本語');
+
 	const raw = api.parseTtmlToYrcPayload(rawAltTtml, { rawOutput: true });
 	assert.equal(raw.lrc.lyric.split('\n').length, 2);
 	assert.equal(raw.amllMetaComplete, true);
@@ -1386,6 +1406,7 @@ test('pure-JS Kugou KRC and QQ QRC decrypt, parse, score, and skip local aligner
 	const sandboxFetch = async (url, init) => {
 		const u = String(url);
 		if (u.startsWith('http://127.0.0.1:')) {
+			if (u.includes('/api/plugin-cache/sync')) return { ok: true, json: async () => ({ ok: true }) };
 			alignerServerCalls += 1;
 			throw new Error('offline');
 		}
@@ -1528,4 +1549,1021 @@ test('pure-JS Kugou KRC and QQ QRC decrypt, parse, score, and skip local aligner
 	assert.equal(resQq.source.name, 'QQ QRC');
 	assert.equal(updatesQq.length, 1);
 	assert.equal(alignerServerCalls, 0, 'must skip local server when QQ QRC hits');
+});
+
+test('lyric source availability probes handle ok, warn, off, disabled, and aggregate all 5 sources', async () => {
+	const storage = Object.create(null);
+	const makeApi = (fetchImpl) => {
+		const windowObj = { fetch: fetchImpl, setTimeout, clearTimeout };
+		const store = { getState: () => ({ playing: {} }), subscribe() {} };
+		const channel = {
+			call() {},
+			registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+		};
+		vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+			window: windowObj,
+			channel,
+			console,
+			Blob,
+			Event,
+			AbortController,
+			Response,
+			Headers,
+			URL,
+			performance: { now: () => 0 },
+			document: {
+				dispatchEvent() {},
+				getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+			},
+			localStorage: {
+				getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+				setItem: (k, v) => { storage[k] = String(v); },
+				removeItem: (k) => { delete storage[k]; },
+				key: (i) => Object.keys(storage)[i] ?? null,
+				get length() { return Object.keys(storage).length; },
+			},
+			betterncm: { fs: { readFileText: () => '' } },
+			fetch: fetchImpl,
+			setTimeout,
+			clearTimeout,
+			setInterval: () => 1,
+			clearInterval: () => {},
+			legacyNativeCmder: { appendRegisterCall() {} },
+		});
+		return windowObj.rnpLyricAlignerBridge;
+	};
+
+	const okFetch = async (url, init = {}) => {
+		const u = String(url);
+		if (u.includes('.ttml')) {
+			if (init.method === 'HEAD') return new Response('', { status: 405 });
+			return new Response('', { status: 404 });
+		}
+		if (u.includes('lyrics.kugou.com/search')) {
+			return new Response(JSON.stringify({ candidates: [{ id: '1' }] }), { status: 200 });
+		}
+		if (u.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+			return new Response(JSON.stringify({ code: 0, req: { data: { body: { song: { list: [{ id: 1 }] } } } } }), { status: 200 });
+		}
+		if (u.includes('/health')) {
+			return new Response(JSON.stringify({
+				ok: true,
+				serverVersion: '0.3.0',
+				apiVersion: 1,
+				alignVersion: '2',
+			}), { status: 200 });
+		}
+		return new Response('', { status: 500 });
+	};
+
+	const failFetch = async () => new Response('', { status: 500 });
+
+	const apiOk = makeApi(okFetch);
+	const offRes = await apiOk.checkLyricSourceAvailability('official');
+	assert.equal(offRes.status, 'ok');
+	assert.equal(offRes.label, '内置可用');
+
+	const amllOk = await apiOk.checkLyricSourceAvailability('amll');
+	assert.equal(amllOk.status, 'ok');
+	assert.match(amllOk.label, /^可用 · \d+ms$/);
+
+	const kgOk = await apiOk.checkLyricSourceAvailability('kugou');
+	assert.equal(kgOk.status, 'ok');
+	assert.match(kgOk.label, /^可用 · \d+ms$/);
+
+	const qqOk = await apiOk.checkLyricSourceAvailability('qq');
+	assert.equal(qqOk.status, 'ok');
+	assert.match(qqOk.label, /^可用 · \d+ms$/);
+
+	const alignOk = await apiOk.checkLyricSourceAvailability('aligner');
+	assert.equal(alignOk.status, 'ok');
+	assert.match(alignOk.label, /^模型可用 · \d+ms$/);
+
+	const allOk = await apiOk.checkAllLyricSourcesAvailability();
+	assert.deepEqual(Object.keys(allOk).sort(), ['aligner', 'amll', 'kugou', 'official', 'qq']);
+	for (const k of ['official', 'amll', 'kugou', 'qq', 'aligner']) {
+		assert.equal(allOk[k].status, 'ok', `${k} should be ok`);
+	}
+
+	// Failure states
+	const amllFail = await apiOk.checkLyricSourceAvailability('amll', { fetchImpl: failFetch });
+	assert.equal(amllFail.status, 'off');
+	const kgFail = await apiOk.checkLyricSourceAvailability('kugou', { fetchImpl: failFetch });
+	assert.equal(kgFail.status, 'off');
+	const qqFail = await apiOk.checkLyricSourceAvailability('qq', { fetchImpl: failFetch });
+	assert.equal(qqFail.status, 'off');
+	const alignFail = await apiOk.checkLyricSourceAvailability('aligner', { fetchImpl: failFetch });
+	assert.equal(alignFail.status, 'warn');
+	assert.equal(alignFail.label, '仅音素（未连服务）');
+
+	// Disabled states
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-enabled'] = 'false';
+	assert.equal((await apiOk.checkLyricSourceAvailability('amll')).status, 'disabled');
+	assert.equal((await apiOk.checkLyricSourceAvailability('kugou')).status, 'disabled');
+	assert.equal((await apiOk.checkLyricSourceAvailability('qq')).status, 'disabled');
+	assert.equal((await apiOk.checkLyricSourceAvailability('aligner')).status, 'disabled');
+});
+
+test('API interception and alignLyrics attach dual-version amllRaw alongside downgraded standard fields', async () => {
+	const duetTtml = `<tt><head><metadata>
+		<ttm:agent type="person" xml:id="v1"/>
+		<ttm:agent type="person" xml:id="v2"/>
+	</metadata></head><body><div>
+		<p begin="47.267" end="51.676" ttm:agent="v2"><span begin="47.267" end="47.451">绛</span><span begin="47.451" end="47.622">唇</span> <span begin="49.554" end="49.746">红</span><span begin="49.763" end="49.924">纱</span><span ttm:role="x-translation" xml:lang="zh-Hans">简体</span><span ttm:role="x-translation" xml:lang="ja">日本語</span></p>
+		<p begin="47.267" end="51.676" ttm:agent="v1"><span begin="48.286" end="48.661">柳</span><span begin="48.661" end="48.822">眉</span></p>
+	</div></body></tt>`;
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-intercept-api'] = 'true';
+	storage['hubertfa-lyrics-amll-enabled'] = 'true';
+	storage['hubertfa-lyrics-auto-best-lyrics'] = 'false';
+	let amllFetches = 0;
+	const origFetch = async (url) => {
+		if (String(url).includes('.ttml')) {
+			amllFetches += 1;
+			return new Response(duetTtml, { status: 200 });
+		}
+		return new Response(JSON.stringify({
+			lrc: { lyric: '[00:47.267]绛唇' },
+			yrc: { lyric: '[47267,1000](47267,500,0)官(47767,500,0)方' },
+		}), { status: 200, headers: { 'content-type': 'application/json' } });
+	};
+	const windowObj = { fetch: origFetch, setTimeout, clearTimeout };
+	const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: 555 } }), subscribe() {} };
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: origFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+	api.setPriorityOrder(['amll', 'official', 'kugou', 'qq', 'aligner']);
+
+	// 1. Intercepted API response carries downgraded standard yrc + lossless amllRaw
+	const intercepted = await (await windowObj.fetch('https://music.163.com/api/song/lyric/v1?id=555')).json();
+	assert.equal(amllFetches, 1);
+	assert.equal(intercepted.source.name, 'AMLL TTML DB');
+	assert.equal(intercepted.yrc.lyric.split('\n').length, 1, 'standard API yrc must be downgraded');
+	assert.equal(intercepted.amllMetaComplete, undefined);
+	assert.ok(intercepted.amllRaw, 'API response must attach amllRaw');
+	assert.equal(intercepted.amllRaw.yrc.lyric.split('\n').length, 2, 'amllRaw must keep separate duet lines');
+	assert.equal(intercepted.amllRaw.amllMetaComplete, true);
+	assert.deepEqual(Array.from(intercepted.amllRaw.duetTimes), [47267]);
+	assert.equal(intercepted.amllRaw.tlyricByLang['ja'], '[00:47.267]日本語');
+
+	// 2. alignLyrics resolves AMLL before official YRC and emits amllRaw via onUpdate (reusing cache)
+	const updates = [];
+	const res = await api.alignLyrics({
+		songId: '555',
+		lines: [{ time: 47267, duration: 1000, originalLyric: '绛唇', dynamicLyric: [{ time: 47267, duration: 500, word: '官' }, { time: 47767, duration: 500, word: '方' }] }],
+		rawLyrics: {
+			lrc: { lyric: '[00:47.267]绛唇' },
+			yrc: { lyric: '[47267,1000](47267,500,0)官(47767,500,0)方' },
+		},
+		onUpdate: (u) => updates.push(u),
+	});
+	assert.equal(amllFetches, 1, 'alignLyrics must reuse AMLL cache');
+	assert.equal(updates.length, 1);
+	assert.equal(res.source.name, 'AMLL TTML DB');
+	assert.equal(res.yrc.lyric.split('\n').length, 1);
+	assert.ok(res.amllRaw);
+	assert.equal(res.amllRaw.yrc.lyric.split('\n').length, 2);
+	assert.equal(res.amllRaw.tlyricByLang['zh-Hans'], '[00:47.267]简体');
+});
+
+test('QQ QRC decrypts real QQ Music ciphertext block and resolves NCM 3.1.x curPlaying metadata', async () => {
+	const zlib = require('node:zlib');
+	const sampleQrcXml = '<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[1000,2000]晴(1000,500)天(1500,1500)"/></LyricInfo></QrcInfos>';
+	const qrcDeflated = zlib.deflateSync(Buffer.from(sampleQrcXml, 'utf8'));
+	const padded = new Uint8Array(Math.ceil(qrcDeflated.length / 8) * 8);
+	padded.set(qrcDeflated);
+
+	let qqHex = '';
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	const sandboxFetch = async (url, opts) => {
+		const u = String(url);
+		if (u.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+			const body = JSON.parse(opts.body);
+			if (body?.req?.method === 'DoSearchForQQMusicDesktop') {
+				assert.equal(body.req.param.query, '晴天 周杰伦');
+				return new Response(JSON.stringify({
+					code: 0,
+					req: { data: { body: { song: { list: [{ id: 97773, mid: '0039MnYb0qxYhV', name: '晴天', singer: [{ name: '周杰伦' }], interval: 269 }] } } } },
+				}), { status: 200 });
+			}
+			return new Response(JSON.stringify({ code: 0, req: { data: { lyric: qqHex } } }), { status: 200 });
+		}
+		return new Response('', { status: 404 });
+	};
+	const windowObj = { fetch: sandboxFetch, setTimeout, clearTimeout };
+	const store = {
+		getState: () => ({
+			playing: {
+				trackFileType: 'online',
+				resourceTrackId: 186016,
+				duration: 269,
+				curPlaying: {
+					track: {
+						id: 186016,
+						name: '晴天',
+						artists: [{ name: '周杰伦' }],
+					},
+				},
+			},
+		}),
+		subscribe() {},
+	};
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: sandboxFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+
+	// 1. Real QQ Music QRC ciphertext block vector from 《晴天》 must decrypt to zlib stream header 789c4d9a5baf56d7
+	const realBlk = Buffer.from('E5D94A70C91F7022', 'hex');
+	const decBlk = api.des3QrcTransform(realBlk, true);
+	assert.equal(api.bytesToHex(decBlk).toLowerCase(), '789c4d9a5baf56d7');
+
+	// 1b. Literal '(' inside QRC/KRC word token (e.g. "((1440,160)") must be escaped as full-width '（' in YRC while preserved as '(' in LRC
+	const parenQrc = api.parseQrcToYrcPayload('[0,2250]((1440,160)Jay(1600,160))(2080,160)');
+	assert.equal(parenQrc.yrc.lyric, '[0,2250](1440,160,0)（(1600,160,0)Jay(2080,160,0))');
+	assert.equal(parenQrc.lrc.lyric, '[00:00.000](Jay)');
+	const liblyricTokens = [...parenQrc.yrc.lyric.slice(parenQrc.yrc.lyric.indexOf(']') + 1).matchAll(/\((\d+),(\d+),(\d+)\)([^(]*)/g)];
+	assert.equal(liblyricTokens.length, 3);
+	assert.equal(liblyricTokens.map((m) => m[4]).join(''), '（Jay)');
+
+	const parenKrc = api.parseKrcToYrcPayload('[0,2000]<0,500,0>(<500,500,0>Jay<1000,500,0>)');
+	assert.equal(parenKrc.yrc.lyric, '[0,2000](0,500,0)（(500,500,0)Jay(1000,500,0))');
+	assert.equal(parenKrc.lrc.lyric, '[00:00.000](Jay)');
+	const krcTokens = [...parenKrc.yrc.lyric.slice(parenKrc.yrc.lyric.indexOf(']') + 1).matchAll(/\((\d+),(\d+),(\d+)\)([^(]*)/g)];
+	assert.equal(krcTokens.length, 3);
+	assert.equal(krcTokens.map((m) => m[4]).join(''), '（Jay)');
+
+	// 2. alignLyrics resolves NCM 3.1.x curPlaying.track + seconds duration and hits QQ QRC
+	qqHex = api.bytesToHex(api.des3QrcTransform(padded, false));
+	api.setPriorityOrder(['qq', 'official', 'amll', 'kugou', 'aligner']);
+	const updates = [];
+	const res = await api.alignLyrics({
+		songId: '186016',
+		lines: [{ time: 1000, duration: 2000, originalLyric: '晴天' }],
+		onUpdate: (u) => updates.push(u),
+	});
+	assert.equal(res.source.name, 'QQ QRC');
+	assert.equal(updates.length, 1);
+	assert.equal(res.yrc.lyric, '[1000,2000](1000,500,0)晴(1500,1500,0)天');
+});
+
+test('auto-best-lyrics selects preferred high-confidence source across official, AMLL, QQ, and Kugou', async () => {
+	const zlib = require('node:zlib');
+	const fullYrc = [
+		'[1000,1000](1000,500,0)第(1500,500,0)一',
+		'[2000,1000](2000,500,0)第(2500,500,0)二',
+		'[3000,1000](3000,500,0)第(3500,500,0)三',
+	].join('\n');
+	const qrcXml = '<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[1000,1000]第(1000,500)一(1500,500)\n[2000,1000]第(2000,500)二(2500,500)\n[3000,1000]第(3000,500)三(3500,500)"/></LyricInfo></QrcInfos>';
+	const qrcDeflated = zlib.deflateSync(Buffer.from(qrcXml, 'utf8'));
+	const qrcPadded = new Uint8Array(Math.ceil(qrcDeflated.length / 8) * 8);
+	qrcPadded.set(qrcDeflated);
+
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-auto-best-lyrics'] = 'true';
+	storage['hubertfa-lyrics-best-match-priority'] = 'qq';
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+
+	let qqHex = '';
+	const sandboxFetch = async (url, opts) => {
+		const u = String(url);
+		if (u.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+			const body = JSON.parse(opts.body);
+			if (body?.req?.method === 'DoSearchForQQMusicDesktop') {
+				return new Response(JSON.stringify({
+					code: 0,
+					req: { data: { body: { song: { list: [{ id: 97773, mid: '0039MnYb0qxYhV', name: '晴天', singer: [{ name: '周杰伦' }], interval: 269 }] } } } },
+				}), { status: 200 });
+			}
+			return new Response(JSON.stringify({ code: 0, req: { data: { lyric: qqHex } } }), { status: 200 });
+		}
+		return new Response('', { status: 404 });
+	};
+	const windowObj = { fetch: sandboxFetch, setTimeout, clearTimeout };
+	const store = {
+		getState: () => ({
+			playing: {
+				trackFileType: 'online',
+				resourceTrackId: 186016,
+				duration: 269,
+				curPlaying: { track: { id: 186016, name: '晴天', artists: [{ name: '周杰伦' }] } },
+			},
+		}),
+		subscribe() {},
+	};
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: sandboxFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+	assert.equal(api.isAutoBestEnabled(), true);
+	assert.equal(api.getBestMatchPriority(), 'qq');
+	// Confirm default is ON when setting is unset
+	const prevAutoBest = storage['hubertfa-lyrics-auto-best-lyrics'];
+	delete storage['hubertfa-lyrics-auto-best-lyrics'];
+	assert.equal(api.isAutoBestEnabled(), true, 'auto-best-lyrics must default to ON');
+	storage['hubertfa-lyrics-auto-best-lyrics'] = prevAutoBest;
+
+	// 1. Multiple high-confidence candidates -> picks preferredSource
+	const multi = [
+		{ sourceKey: 'official', payload: { yrc: { lyric: fullYrc } }, matchScore: 100 },
+		{ sourceKey: 'amll', payload: { yrc: { lyric: fullYrc }, amllRaw: { duetEntries: [{ time: 1000, text: 'a' }] } }, matchScore: 100 },
+		{ sourceKey: 'qq', payload: { yrc: { lyric: fullYrc } }, matchScore: 95 },
+		{ sourceKey: 'kugou', payload: { yrc: { lyric: fullYrc } }, matchScore: 92 },
+	];
+	assert.equal(api.selectBestWordLyricCandidate(multi, { preferredSource: 'qq' }).sourceKey, 'qq');
+	assert.equal(api.selectBestWordLyricCandidate(multi, { preferredSource: 'amll' }).sourceKey, 'amll');
+
+	// 2. Low-confidence preferredSource loses to high-confidence alternative
+	const mixed = [
+		{ sourceKey: 'qq', payload: { yrc: { lyric: fullYrc } }, matchScore: 55 },
+		{ sourceKey: 'kugou', payload: { yrc: { lyric: fullYrc } }, matchScore: 95 },
+	];
+	assert.equal(api.selectBestWordLyricCandidate(mixed, { preferredSource: 'qq' }).sourceKey, 'kugou');
+
+	// 3. Rejects stub/non-word-timed when full high-confidence source exists
+	const withStub = [
+		{ sourceKey: 'qq', payload: { yrc: { lyric: '[1000,500](1000,500,0)短' } }, matchScore: 100 },
+		{ sourceKey: 'official', payload: { yrc: { lyric: '[00:01.00]纯逐行无逐字' } }, matchScore: 100 },
+		{ sourceKey: 'kugou', payload: { yrc: { lyric: fullYrc } }, matchScore: 90 },
+	];
+	assert.equal(api.selectBestWordLyricCandidate(withStub, { preferredSource: 'qq' }).sourceKey, 'kugou');
+
+	// 4. alignLyrics with auto-best-lyrics=true overrides official YRC with high-confidence QQ QRC
+	qqHex = api.bytesToHex(api.des3QrcTransform(qrcPadded, false));
+	const updates = [];
+	const res = await api.alignLyrics({
+		songId: '186016',
+		lines: [{ time: 1000, duration: 1000, originalLyric: '第一', dynamicLyric: [{ time: 1000, duration: 500, word: '第' }, { time: 1500, duration: 500, word: '一' }] }],
+		rawLyrics: { lrc: { lyric: '[00:01.00]第一' }, yrc: { lyric: fullYrc } },
+		onUpdate: (u) => updates.push(u),
+	});
+	assert.equal(res.source.name, 'QQ QRC');
+	assert.equal(updates.length, 1);
+});
+
+test('universal mode injectYrcIntoApiResponse handles colon fractional LRC, [offset], exact lineStart, and JSON credits', () => {
+	const h = createHarness();
+	const url = 'https://music.163.com/api/song/lyric/v1?id=123456';
+
+	// 1. Colon fractional timestamps [mm:ss:xx] + exact LRC lineStart anchoring (no +80ms drift)
+	const colonRes = h.api.injectYrcIntoApiResponse(url, {
+		lrc: { lyric: '{"t":0,"c":[{"tx":"作词: "},{"tx":"测试"}]}\n[00:01:50]第一句歌词\n[00:04:20]第二句歌词' },
+	});
+	assert.equal(colonRes.modified, true);
+	const rows = colonRes.data.yrc.lyric.split('\n');
+	assert.equal(rows[0], '{"t":0,"c":[{"tx":"作词: "},{"tx":"测试"}]}', 'JSON credit line must be preserved');
+	assert.match(rows[1], /^\[1500,\d+\]/, 'line 1 header must anchor to 1500ms');
+	assert.match(rows[2], /^\[4200,\d+\]/, 'line 2 header must anchor to 4200ms');
+
+	// 2. [offset:500] shifts timestamps earlier by 500ms
+	const offsetRes = h.api.injectYrcIntoApiResponse(url, {
+		lrc: { lyric: '[offset:500]\n[00:02.00]第一句\n[00:05.00]第二句' },
+	});
+	assert.equal(offsetRes.modified, true);
+	const offRows = offsetRes.data.yrc.lyric.split('\n');
+	assert.match(offRows[0], /^\[1500,\d+\]/, 'offset 500 must shift 2000ms -> 1500ms');
+	assert.match(offRows[1], /^\[4500,\d+\]/, 'offset 500 must shift 5000ms -> 4500ms');
+
+	// 3. Short empty spacer lines (<= 5000ms) must not truncate preceding line (song 3382709068 regression),
+	//    while real interlude markers (> 5000ms) still bound the preceding line.
+	const spacerRes = h.api.injectYrcIntoApiResponse(url, {
+		lrc: {
+			lyric: [
+				'[00:14.238]魔法ランプのジーニーは、相当なぼっちなんだって！',
+				'[00:14.989]',
+				'[00:16.763]OKOK',
+				'[00:20.000]间奏前',
+				'[00:23.000]',
+				'[00:35.000]间奏后',
+			].join('\n'),
+		},
+	});
+	assert.equal(spacerRes.modified, true);
+	const spRows = spacerRes.data.yrc.lyric.split('\n');
+	const spLine0 = spRows[0].match(/^\[(\d+),(\d+)\]/);
+	const spLine2 = spRows[2].match(/^\[(\d+),(\d+)\]/);
+	assert.ok(spLine0 && spLine2);
+	assert.equal(Number(spLine0[1]), 14238);
+	assert.ok(Number(spLine0[2]) >= 2200 && Number(spLine0[2]) <= 2525, `expected ~2300-2525ms, got ${spLine0[2]}ms`);
+	assert.equal(Number(spLine2[1]), 20000);
+	assert.ok(Number(spLine2[2]) <= 3000, `expected interlude-bounded <= 3000ms, got ${spLine2[2]}ms`);
+});
+
+test('universal mode reuses same-song v4 model cache saved under different line index/hash by timestamp', () => {
+	const h = createHarness({
+		initialStorage: {
+			'hubertfa-lyrics-timing-v4-55555-otherhash': JSON.stringify({
+				version: 'v4',
+				pluginVersion: '0.3.0',
+				alignVersion: '2',
+				updatedAt: Date.now(),
+				entries: [
+					[2, [
+						{ start_char: 0, end_char: 1, start_ms: 1050, end_ms: 1650 },
+						{ start_char: 1, end_char: 2, start_ms: 1650, end_ms: 2300 },
+						{ start_char: 2, end_char: 3, start_ms: 2300, end_ms: 3100 },
+					]],
+				],
+			}),
+		},
+	});
+	const res = h.api.injectYrcIntoApiResponse('https://music.163.com/api/song/lyric/v1?id=55555', {
+		lrc: { lyric: '[00:01.00]第一句\n[00:05.00]第二句' },
+	});
+	assert.equal(res.modified, true);
+	assert.match(res.data.source.name, /LyricAligner\(模型\)/);
+	const words0 = parseYrcWords(res.data.yrc.lyric.split('\n')[0]);
+	assert.equal(words0[0].time, 1050);
+	assert.equal(words0[0].duration, 600);
+});
+
+test('plugin cache snapshot syncs localStorage entries to server and honors pendingCacheDeletes', async () => {
+	const syncBodies = [];
+	let pendingDeletes = null;
+	const k1 = 'hubertfa-lyrics-timing-v4-11111-abc';
+	const k2 = 'hubertfa-lyrics-timing-v4-22222-def';
+	const h = createHarness({
+		initialStorage: {
+			[k1]: JSON.stringify({
+				version: 'v4',
+				alignVersion: '2',
+				updatedAt: 1700000002000,
+				songId: '11111',
+				songName: '测试歌一',
+				artist: '歌手A',
+				mode: 'online',
+				lang: 'zh',
+				totalLines: 1,
+				lineTexts: { 0: '你好' },
+				entries: [[0, [{ start_char: 0, end_char: 1, start_ms: 1000, end_ms: 1400 }, { start_char: 1, end_char: 2, start_ms: 1400, end_ms: 1900 }]]],
+			}),
+			[k2]: JSON.stringify({
+				version: 'v4',
+				alignVersion: '2',
+				updatedAt: 1700000001000,
+				songId: '22222',
+				songName: '测试歌二',
+				artist: '歌手B',
+				mode: 'online',
+				lang: 'ja',
+				totalLines: 1,
+				lineTexts: { 0: '夢' },
+				entries: [[0, [{ start_char: 0, end_char: 1, start_ms: 2000, end_ms: 2500 }]]],
+			}),
+		},
+		fetchImpl: async (url, init = {}) => {
+			const u = String(url);
+			if (u.includes('/health')) {
+				return {
+					ok: true,
+					json: async () => ({
+						ok: true,
+						serverVersion: '0.3.0',
+						apiVersion: 1,
+						minPluginVersion: '0.3.0',
+						...(pendingDeletes ? { pendingCacheDeletes: pendingDeletes } : {}),
+					}),
+				};
+			}
+			if (u.includes('/api/plugin-cache/sync')) {
+				syncBodies.push(JSON.parse(init.body));
+				return { ok: true, json: async () => ({ ok: true }) };
+			}
+			return { ok: false };
+		},
+	});
+
+	const snap = h.api.buildPluginCacheSnapshot();
+	assert.equal(snap.length, 2);
+	assert.equal(snap[0].songName, '测试歌一');
+	assert.equal(snap[0].lines[0].text, '你好');
+	assert.equal(snap[0].lines[0].tokens[0].text, '你');
+
+	// First heartbeat syncs both songs from localStorage to server
+	await h.api.sendServerHeartbeat(true);
+	assert.equal(syncBodies.length, 1);
+	assert.equal(syncBodies[0].songs.length, 2);
+
+	// Server queues deletion of k1 -> next heartbeat deletes k1 from localStorage and acks
+	pendingDeletes = { seq: 5, all: false, keys: [k1] };
+	await h.api.sendServerHeartbeat(true);
+	assert.equal(h.storage[k1], undefined, 'deleted key must be removed from plugin localStorage');
+	assert.ok(h.storage[k2], 'unrelated key must stay');
+	assert.equal(syncBodies.length, 2);
+	assert.equal(syncBodies[1].ackDeleteSeq, 5);
+	assert.equal(syncBodies[1].songs.length, 1);
+	assert.equal(syncBodies[1].songs[0].songKey, k2);
+});
+
+test('resolveBestWordLyric early-stops on high-confidence preferred source and aborts slower fetches', async () => {
+	const zlib = require('node:zlib');
+	const fullOfficialYrc = [
+		'[1000,1000](1000,500,0)官(1500,500,0)一',
+		'[2000,1000](2000,500,0)官(2500,500,0)二',
+		'[3000,1000](3000,500,0)官(3500,500,0)三',
+	].join('\n');
+	const qrcXml = '<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[1000,1000]第(1000,500)一(1500,500)\n[2000,1000]第(2000,500)二(2500,500)\n[3000,1000]第(3000,500)三(3500,500)"/></LyricInfo></QrcInfos>';
+	const qrcDeflated = zlib.deflateSync(Buffer.from(qrcXml, 'utf8'));
+	const qrcPadded = new Uint8Array(Math.ceil(qrcDeflated.length / 8) * 8);
+	qrcPadded.set(qrcDeflated);
+
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-auto-best-lyrics'] = 'true';
+	storage['hubertfa-lyrics-best-match-priority'] = 'official';
+	storage['hubertfa-lyrics-amll-enabled'] = 'true';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'true';
+
+	let externalFetchCount = 0;
+	let kugouAborted = false;
+	let qqHex = '';
+	const sandboxFetch = async (url, opts = {}) => {
+		const u = String(url);
+		if (u.includes('.ttml')) {
+			externalFetchCount += 1;
+			return new Response('', { status: 404 });
+		}
+		if (u.includes('lyrics.kugou.com')) {
+			externalFetchCount += 1;
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => resolve(new Response(JSON.stringify({ candidates: [] }), { status: 200 })), 5000);
+				opts.signal?.addEventListener('abort', () => {
+					kugouAborted = true;
+					clearTimeout(timer);
+					const err = new Error('aborted');
+					err.name = 'AbortError';
+					reject(err);
+				}, { once: true });
+			});
+		}
+		if (u.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+			externalFetchCount += 1;
+			const body = JSON.parse(opts.body);
+			if (body?.req?.method === 'DoSearchForQQMusicDesktop') {
+				return new Response(JSON.stringify({
+					code: 0,
+					req: { data: { body: { song: { list: [{ id: 97773, mid: '0039MnYb0qxYhV', name: '晴天', singer: [{ name: '周杰伦' }], interval: 269 }] } } } },
+				}), { status: 200 });
+			}
+			return new Response(JSON.stringify({ code: 0, req: { data: { lyric: qqHex } } }), { status: 200 });
+		}
+		return new Response('', { status: 404 });
+	};
+	const windowObj = { fetch: sandboxFetch, setTimeout, clearTimeout };
+	const store = {
+		getState: () => ({
+			playing: {
+				trackFileType: 'online',
+				resourceTrackId: 186016,
+				duration: 269,
+				curPlaying: { track: { id: 186016, name: '晴天', artists: [{ name: '周杰伦' }] } },
+			},
+		}),
+		subscribe() {},
+	};
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: sandboxFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+	qqHex = api.bytesToHex(api.des3QrcTransform(qrcPadded, false));
+
+	// 1. Official preferred + high-confidence official YRC -> returns null with 0 external fetches
+	const offRes = await api.alignLyrics({
+		songId: '186016',
+		rawLyrics: { yrc: { lyric: fullOfficialYrc } },
+		lines: [{ time: 1000, duration: 1000, originalLyric: '官一' }],
+	});
+	assert.equal(offRes, null);
+	assert.equal(externalFetchCount, 0);
+
+	// 2. QQ preferred + high-confidence QQ QRC while Kugou hangs 5s -> resolves immediately and aborts Kugou
+	storage['hubertfa-lyrics-best-match-priority'] = 'qq';
+	const t0 = Date.now();
+	const qqRes = await api.alignLyrics({
+		songId: '186016',
+		lines: [{ time: 1000, duration: 1000, originalLyric: '第一' }],
+	});
+	const elapsed = Date.now() - t0;
+	assert.equal(qqRes.source.name, 'QQ QRC');
+	assert.equal(kugouAborted, true, 'slower Kugou fetch must be aborted on preferred-source early-stop');
+	assert.ok(elapsed < 500, `expected early-stop < 500ms, got ${elapsed}ms`);
+});
+
+test('custom events fire on ready, config change, cache clear, and lyrics update', async () => {
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	const events = [];
+	const doc = {
+		dispatchEvent: (ev) => {
+			events.push({ type: ev.type, detail: ev.detail });
+		},
+		getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+	};
+	const store = {
+		getState: () => ({
+			playing: {
+				trackFileType: 'online',
+				resourceTrackId: 98765,
+				duration: 180,
+				curPlaying: { track: { id: 98765, name: '测试曲', artists: [{ name: '测试歌手' }] } },
+			},
+		}),
+		subscribe() {},
+	};
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	const windowObj = { fetch: async () => new Response('', { status: 404 }), setTimeout, clearTimeout };
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Event,
+		CustomEvent: typeof CustomEvent === 'function' ? CustomEvent : undefined,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: doc,
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: windowObj.fetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+	assert.deepEqual({ ...api.EVENTS }, {
+		READY: 'lyricaligner:ready',
+		CONFIG_CHANGED: 'lyricaligner:config-changed',
+		CACHE_CLEARED: 'lyricaligner:cache-cleared',
+		LYRICS_UPDATED: 'lyricaligner:lyrics-updated',
+	});
+
+	const readyEv = events.find((e) => e.type === api.EVENTS.READY);
+	assert.ok(readyEv, 'lyricaligner:ready should fire on init');
+	assert.equal(readyEv.detail.apiVersion, 1);
+	assert.equal(readyEv.detail.config.enabled, true);
+
+	api.setBestMatchPriority('qq');
+	const cfgEv1 = events.filter((e) => e.type === api.EVENTS.CONFIG_CHANGED).pop();
+	assert.equal(cfgEv1.detail.key, 'bestMatchPriority');
+	assert.equal(cfgEv1.detail.value, 'qq');
+	assert.equal(cfgEv1.detail.shouldReloadLyrics, true);
+	assert.equal(api.getConfig().bestMatchPriority, 'qq');
+
+	api.setPriorityOrder(['qq', 'official', 'amll', 'kugou', 'aligner']);
+	const cfgEv2 = events.filter((e) => e.type === api.EVENTS.CONFIG_CHANGED).pop();
+	assert.equal(cfgEv2.detail.key, 'priorityOrder');
+	assert.equal(cfgEv2.detail.shouldReloadLyrics, true);
+
+	api.clearCache();
+	const clearEv = events.find((e) => e.type === api.EVENTS.CACHE_CLEARED);
+	assert.ok(clearEv, 'lyricaligner:cache-cleared should fire on clearCache');
+	assert.equal(clearEv.detail.scope, 'all');
+	assert.equal(clearEv.detail.shouldReloadLyrics, true);
+
+	const abortCtrl = new AbortController();
+	await api.alignLyrics({
+		songId: '98765',
+		lines: [{ time: 1000, duration: 2000, originalLyric: '你好世界' }],
+		signal: abortCtrl.signal,
+	});
+	abortCtrl.abort();
+	const updEv = events.find((e) => e.type === api.EVENTS.LYRICS_UPDATED);
+	assert.ok(updEv, 'lyricaligner:lyrics-updated should fire when alignLyrics emits');
+	assert.equal(updEv.detail.songId, '98765');
+	assert.ok(updEv.detail.payload?.yrc?.lyric);
+});
+
+test('AMLL mirror preference, miss-cache TTL, resolve timeout cap, and fetch signal forwarding', async () => {
+	const storage = Object.create(null);
+	storage['hubertfa-lyrics-intercept-api'] = 'true';
+	storage['hubertfa-lyrics-auto-best-lyrics'] = 'true';
+	storage['hubertfa-lyrics-best-match-priority'] = 'amll';
+	storage['hubertfa-lyrics-amll-enabled'] = 'true';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'true';
+
+	const validTtml = `<tt><body><div>
+		<p begin="1.0" end="2.0"><span begin="1.0" end="1.5">你</span><span begin="1.5" end="2.0">好</span></p>
+		<p begin="2.0" end="3.0"><span begin="2.0" end="2.5">世</span><span begin="2.5" end="3.0">界</span></p>
+		<p begin="3.0" end="4.0"><span begin="3.0" end="3.5">啊</span><span begin="3.5" end="4.0">呀</span></p>
+	</div></body></tt>`;
+
+	let fakeNow = 1700000000000;
+	const origDateNow = Date.now;
+	const mirrorCalls = [];
+	let ttlSongCalls = 0;
+	let ttlSongReturns200 = false;
+	let slowAborted = false;
+	let reqSignalAborted = false;
+
+	const sandboxFetch = async (url, opts = {}) => {
+		const u = String(url);
+		if (u.includes('/api/song/lyric/v1')) {
+			return new Response(JSON.stringify({ lrc: { lyric: '[00:01.000]你好' } }), { status: 200 });
+		}
+		if (u.includes('10001.ttml')) {
+			mirrorCalls.push(u);
+			if (u.includes('bikonoo')) return new Response('', { status: 500 });
+			return new Response(validTtml, { status: 200 });
+		}
+		if (u.includes('10002.ttml')) {
+			mirrorCalls.push(u);
+			return new Response(validTtml, { status: 200 });
+		}
+		if (u.includes('10003.ttml')) {
+			ttlSongCalls += 1;
+			return ttlSongReturns200 ? new Response(validTtml, { status: 200 }) : new Response('', { status: 404 });
+		}
+		if (u.includes('lyrics.kugou.com') || u.includes('u.y.qq.com') || u.includes('10004.ttml')) {
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => resolve(new Response('', { status: 404 })), 5000);
+				opts.signal?.addEventListener('abort', () => {
+					if (u.includes('10004.ttml')) reqSignalAborted = true;
+					else slowAborted = true;
+					clearTimeout(timer);
+					const err = new Error('aborted');
+					err.name = 'AbortError';
+					reject(err);
+				}, { once: true });
+			});
+		}
+		return new Response('', { status: 404 });
+	};
+
+	const windowObj = { fetch: sandboxFetch, setTimeout, clearTimeout };
+	const store = {
+		getState: () => ({
+			playing: {
+				trackFileType: 'online',
+				resourceTrackId: 10004,
+				duration: 180,
+				curPlaying: { track: { id: 10004, name: '慢速歌', artists: [{ name: '歌手' }] } },
+			},
+		}),
+		subscribe() {},
+	};
+	const channel = {
+		call() {},
+		registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }),
+	};
+	const FakeDate = class extends Date {
+		static now() { return fakeNow; }
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8'), {
+		window: windowObj,
+		channel,
+		console,
+		Blob,
+		Date: FakeDate,
+		Event,
+		CustomEvent: typeof CustomEvent === 'function' ? CustomEvent : undefined,
+		AbortController,
+		Response,
+		Headers,
+		URL,
+		DecompressionStream,
+		TextDecoder,
+		TextEncoder,
+		atob,
+		btoa,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: (id) => (id === 'root' ? { _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } } : null),
+		},
+		localStorage: {
+			getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: (k) => { delete storage[k]; },
+			key: (i) => Object.keys(storage)[i] ?? null,
+			get length() { return Object.keys(storage).length; },
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: sandboxFetch,
+		setTimeout,
+		clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		legacyNativeCmder: { appendRegisterCall() {} },
+	});
+	const api = windowObj.rnpLyricAlignerBridge;
+
+	// 1. AMLL mirror preference: mirror 1 fails, mirror 2 succeeds -> next song tries mirror 2 FIRST
+	const res1 = await api.fetchAmllTtmlLyrics('10001');
+	assert.ok(res1?.yrc?.lyric);
+	assert.equal(mirrorCalls.length, 2);
+	assert.ok(mirrorCalls[0].includes('bikonoo'));
+	assert.ok(mirrorCalls[1].includes('dimeta'));
+
+	mirrorCalls.length = 0;
+	const res2 = await api.fetchAmllTtmlLyrics('10002');
+	assert.ok(res2?.yrc?.lyric);
+	assert.equal(mirrorCalls.length, 1);
+	assert.ok(mirrorCalls[0].includes('dimeta'), 'preferred mirror should be tried first');
+
+	// 2. Miss-cache TTL: 404 cached for 5 min, then re-fetched after expiry
+	assert.equal(await api.fetchAmllTtmlLyrics('10003'), null);
+	assert.equal(ttlSongCalls, 1);
+	fakeNow += 60 * 1000;
+	assert.equal(await api.fetchAmllTtmlLyrics('10003'), null);
+	assert.equal(ttlSongCalls, 1, 'miss should stay cached within TTL');
+	ttlSongReturns200 = true;
+	fakeNow += 5 * 60 * 1000;
+	const res3 = await api.fetchAmllTtmlLyrics('10003');
+	assert.ok(res3?.yrc?.lyric, 'miss should expire after 5 minutes and re-fetch');
+	assert.equal(ttlSongCalls, 2);
+
+	// 3. resolveBestWordLyric timeout cap returns already-resolved candidate promptly and aborts slow sources
+	const officialYrc = [
+		'[1000,1000](1000,500,0)官(1500,500,0)一',
+		'[2000,1000](2000,500,0)官(2500,500,0)二',
+		'[3000,1000](3000,500,0)官(3500,500,0)三',
+	].join('\n');
+	const t0 = origDateNow();
+	const capped = await api.resolveBestWordLyric({
+		songId: '10004',
+		rawLyrics: { yrc: { lyric: officialYrc } },
+		hasOfficialYrc: true,
+		fetchImpl: sandboxFetch,
+		timeoutMs: 120,
+	});
+	const elapsed = origDateNow() - t0;
+	assert.equal(capped?.sourceKey, 'official');
+	assert.equal(slowAborted, true, 'slow external requests must be aborted on timeout cap');
+	assert.ok(elapsed < 400, `expected timeout cap < 400ms, got ${elapsed}ms`);
+
+	// 4. window.fetch forwards init.signal into interceptor race and aborts cleanly
+	const callerCtrl = new AbortController();
+	const fetchPromise = windowObj.fetch('https://music.163.com/api/song/lyric/v1?id=10004', { signal: callerCtrl.signal });
+	await new Promise((r) => setTimeout(r, 30));
+	callerCtrl.abort();
+	const fetchRes = await fetchPromise;
+	assert.equal(fetchRes.status, 200);
+	assert.equal(reqSignalAborted, true, 'aborting caller fetch signal must abort in-flight AMLL fetch');
 });

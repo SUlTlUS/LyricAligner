@@ -1,5 +1,50 @@
 [
   {
+    "version": "0.4.0",
+    "changes": [
+      [
+        "add",
+        "新增「自动使用最佳歌词」（默认开启）与「歌词匹配优先级」，并发检索网易云音乐、AMLLDB、QQ 音乐、酷狗音乐并支持偏好源高置信度早停",
+        true
+      ],
+      [
+        "add",
+        "支持纯前端 QQ QRC（3DES + zlib）与酷狗 KRC（XOR + zlib）逐字歌词解密，以及歌词源可用性实时检测",
+        true
+      ],
+      [
+        "add",
+        "AMLLDB 同体双版本输出（标准降级 YRC/LRC + 完整对唱 amllRaw），兼顾原生页、通用歌词插件与对唱歌词渲染",
+        true
+      ],
+      [
+        "add",
+        "新增自定义 DOM 事件（lyricaligner:ready / config-changed / cache-cleared / lyrics-updated）与 API.md 集成文档",
+        true
+      ],
+      [
+        "add",
+        "设置页拆分为「插件设置 / 服务端设置」双栏，并将「启用 LyricAligner」升级为总开关",
+        true
+      ],
+      [
+        "optimize",
+        "通用模式（fetch 与 XHR）增加 3 秒总超时保护、调用方取消信号透传、AMLL 镜像优选与空结果 5 分钟 TTL 缓存",
+        false
+      ],
+      [
+        "optimize",
+        "缓存统一由插件 localStorage 维护，服务端纯内存同步读取插件缓存不再落盘 song_cache.json，并支持双向删除同步",
+        false
+      ],
+      [
+        "optimize",
+        "优化通用模式 LRC 解析（忽略短空行间隔与时间戳修正）、YRC/KRC/QRC 半角括号转义及同歌 v4 模型缓存复用，提升跨插件时间轴准确性",
+        false
+      ]
+    ]
+  },
+  {
     "version": "0.3.0",
     "changes": [
       [
@@ -9,12 +54,7 @@
       ],
       [
         "add",
-        "支持内置 AMLL TTML 歌词库与网易云底层歌词 API 拦截，为通用歌词插件提供逐字支持",
-        true
-      ],
-      [
-        "add",
-        "新增歌词来源优先级自定义排序（官方逐字 / AMLL / LyricAligner）与首次使用引导弹窗",
+        "支持内置 AMLL TTML 歌词库、网易云底层歌词 API 拦截与首次使用引导弹窗",
         true
       ],
       [
