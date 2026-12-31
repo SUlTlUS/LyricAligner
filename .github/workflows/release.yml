@@ -303,8 +303,27 @@ jobs:
           done
           test -f server-assets/LyricAlignerServer-win-Setup.exe || { echo "Missing LyricAlignerServer-win-Setup.exe" >&2; exit 1; }
           test -f server-assets/releases.win.json || { echo "Missing releases.win.json" >&2; exit 1; }
+          upload_with_retry() {
+            local tag="$1"
+            shift
+            for asset in "$@"; do
+              local ok=false
+              for attempt in 1 2 3 4; do
+                if gh release upload "$tag" "$asset" --clobber; then
+                  ok=true
+                  break
+                fi
+                echo "Upload failed for $asset (attempt $attempt/4), retrying in $((attempt * 5))s..." >&2
+                sleep $((attempt * 5))
+              done
+              if [ "$ok" != "true" ]; then
+                echo "Failed to upload $asset after 4 attempts" >&2
+                exit 1
+              fi
+            done
+          }
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            upload_with_retry "$TAG" "${ASSETS[@]}"
             if [ "$HAS_NOTES" = "true" ] && [ -f RELEASE_NOTES.md ]; then
               gh release edit "$TAG" --notes-file RELEASE_NOTES.md
             fi
@@ -318,5 +337,6 @@ jobs:
             if [ "$PRERELEASE" = "true" ]; then
               ARGS+=(--prerelease)
             fi
-            gh release create "$TAG" "${ASSETS[@]}" "${ARGS[@]}"
+            gh release create "$TAG" "${ARGS[@]}"
+            upload_with_retry "$TAG" "${ASSETS[@]}"
           fi
