@@ -380,7 +380,7 @@
 		return '';
 	};
 
-	const PLUGIN_VERSION = '0.4.2';
+	const PLUGIN_VERSION = '0.4.3';
 	const API_VERSION = 1;
 	const MIN_SERVER_VERSION = '0.3.0';
 	const MIN_API_VERSION = 1;

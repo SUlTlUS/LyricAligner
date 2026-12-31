@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.4.3",
+    "changes": [
+      [
+        "fix",
+        "修复 Velopack 安装版覆盖更新时清空模型与配置的问题：持久化数据目录迁移至 %APPDATA%\\LyricAlignerServer，启动时自动迁移旧目录文件",
+        true
+      ]
+    ]
+  },
+  {
     "version": "0.4.2",
     "changes": [
       [

@@ -490,6 +490,27 @@ class HideTrayAndFollowProcessTests(unittest.TestCase):
         self.assertTrue(args.no_tray)
         self.assertEqual(args.follow_process, 'cloudmusic.exe')
 
+    def test_migrate_legacy_velopack_data_preserves_existing_files(self):
+        import tempfile
+        from pathlib import Path
+        import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / 'legacy'
+            target = Path(tmp) / 'roaming'
+            (legacy / '1218_hfa_model_new_dict').mkdir(parents=True)
+            (legacy / 'models' / 'vocal').mkdir(parents=True)
+            (legacy / '1218_hfa_model_new_dict' / 'model.onnx').write_bytes(b'new-model')
+            (legacy / 'models' / 'vocal' / 'x.onnx').write_bytes(b'vocal-model')
+            (legacy / 'config.json').write_text('{"port": 19765}', 'utf-8')
+            (target / '1218_hfa_model_new_dict').mkdir(parents=True)
+            (target / '1218_hfa_model_new_dict' / 'model.onnx').write_bytes(b'keep-existing')
+
+            server._migrate_legacy_velopack_data(legacy, target)
+            self.assertEqual((target / '1218_hfa_model_new_dict' / 'model.onnx').read_bytes(), b'keep-existing')
+            self.assertEqual((target / 'models' / 'vocal' / 'x.onnx').read_bytes(), b'vocal-model')
+            self.assertEqual((target / 'config.json').read_text('utf-8'), '{"port": 19765}')
+
 
 if __name__ == '__main__':
     unittest.main()

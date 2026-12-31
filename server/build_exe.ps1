@@ -11,7 +11,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$serverVersion = '0.4.2'
+$serverVersion = '0.4.3'
 $versionJsonPath = Join-Path $serverDir '..\version.json'
 if (Test-Path -LiteralPath $versionJsonPath) {
     try {

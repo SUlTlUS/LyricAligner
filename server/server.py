@@ -32,13 +32,45 @@ def _is_velopack_install():
     return bool(IS_FROZEN and APP_DIR.name.lower() == 'current' and (APP_DIR.parent / 'Update.exe').is_file())
 
 
+def _migrate_legacy_velopack_data(legacy_dir: Path, target_dir: Path):
+    import shutil
+    try:
+        if not legacy_dir.is_dir() or legacy_dir.resolve() == target_dir.resolve():
+            return
+        for name in ('1218_hfa_model_new_dict', 'models', 'config.json'):
+            src = legacy_dir / name
+            dst = target_dir / name
+            if src.is_file():
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            elif src.is_dir():
+                for child in src.rglob('*'):
+                    if not child.is_file():
+                        continue
+                    rel = child.relative_to(src)
+                    out = dst / rel
+                    if not out.exists():
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(child, out)
+    except Exception:
+        pass
+
+
 def _resolve_data_dir():
     env_dir = os.environ.get('LYRIC_ALIGNER_DATA_DIR', '').strip()
     if env_dir:
         d = Path(env_dir).expanduser()
-    elif _is_velopack_install():
-        d = APP_DIR.parent / 'data'
-    elif IS_FROZEN:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    if _is_velopack_install():
+        roaming = os.environ.get('APPDATA', '').strip()
+        base = Path(roaming) if roaming else (Path.home() / 'AppData' / 'Roaming')
+        d = base / 'LyricAlignerServer'
+        d.mkdir(parents=True, exist_ok=True)
+        _migrate_legacy_velopack_data(APP_DIR.parent / 'data', d)
+        return d
+    if IS_FROZEN:
         d = APP_DIR / 'data'
     else:
         sibling = Path(__file__).resolve().parents[2] / 'HubertFA'
@@ -64,8 +96,8 @@ VERSION_MANIFEST_PATH = (
 
 def _load_version_manifest():
     defaults = {
-        'pluginVersion': '0.4.2',
-        'serverVersion': '0.4.2',
+        'pluginVersion': '0.4.3',
+        'serverVersion': '0.4.3',
         'apiVersion': 1,
         'minServerVersion': '0.3.0',
         'minPluginVersion': '0.3.0',
@@ -84,7 +116,7 @@ def _load_version_manifest():
 
 
 _VERSION_MANIFEST = _load_version_manifest()
-SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.2')).strip() or '0.4.2'
+SERVER_VERSION = str(_VERSION_MANIFEST.get('serverVersion', '0.4.3')).strip() or '0.4.3'
 PLUGIN_VERSION = SERVER_VERSION
 API_VERSION = int(_VERSION_MANIFEST.get('apiVersion', 1) or 1)
 MIN_PLUGIN_VERSION = str(_VERSION_MANIFEST.get('minPluginVersion', '0.3.0')).strip() or '0.3.0'
