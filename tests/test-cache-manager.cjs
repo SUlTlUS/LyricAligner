@@ -47,7 +47,7 @@ function makeTimingEntry({ songId, songName, artist, mode, alignVersion = '3', u
 		entries.push([i, [{ start_char: 0, end_char: 1, start_ms: i * 1000, end_ms: i * 1000 + 500 }]]);
 	}
 	return JSON.stringify({
-		version: 'v4',
+		version: 'v5',
 		alignVersion,
 		songId,
 		songName,
@@ -60,8 +60,8 @@ function makeTimingEntry({ songId, songName, artist, mode, alignVersion = '3', u
 }
 
 test('listCachedSongs and getCacheStats categorize online, local, and legacy entries', () => {
-	const kOnline = 'hubertfa-lyrics-timing-v4-101-abc';
-	const kLocal = 'hubertfa-lyrics-timing-v4-loc1-def';
+	const kOnline = 'hubertfa-lyrics-timing-v5-101-abc';
+	const kLocal = 'hubertfa-lyrics-timing-v5-loc1-def';
 	const kLegacyVer = 'hubertfa-lyrics-timing-v3-202-ghi';
 	const kOldAlign = 'hubertfa-lyrics-timing-v2-303-jkl';
 
@@ -91,8 +91,8 @@ test('listCachedSongs and getCacheStats categorize online, local, and legacy ent
 });
 
 test('deleteCachedSong deletes single key and emits cache-cleared event', () => {
-	const k1 = 'hubertfa-lyrics-timing-v4-111-a';
-	const k2 = 'hubertfa-lyrics-timing-v4-222-b';
+	const k1 = 'hubertfa-lyrics-timing-v5-111-a';
+	const k2 = 'hubertfa-lyrics-timing-v5-222-b';
 	const h = createHarness({
 		[k1]: makeTimingEntry({ songId: '111', songName: 'One', mode: 'online', updatedAt: 1 }),
 		[k2]: makeTimingEntry({ songId: '222', songName: 'Two', mode: 'online', updatedAt: 2 }),
@@ -112,8 +112,8 @@ test('deleteCachedSong deletes single key and emits cache-cleared event', () => 
 });
 
 test('clearCacheByCategory removes only matching category entries', () => {
-	const kOnline = 'hubertfa-lyrics-timing-v4-101-a';
-	const kLocal = 'hubertfa-lyrics-timing-v4-102-b';
+	const kOnline = 'hubertfa-lyrics-timing-v5-101-a';
+	const kLocal = 'hubertfa-lyrics-timing-v5-102-b';
 	const kLegacy = 'hubertfa-lyrics-timing-v3-103-c';
 	const seed = () => ({
 		[kOnline]: makeTimingEntry({ songId: '101', songName: 'Online', mode: 'online', updatedAt: 1 }),
@@ -142,4 +142,247 @@ test('clearCacheByCategory removes only matching category entries', () => {
 	const hAll = createHarness(seed());
 	assert.equal(hAll.api.clearCacheByCategory('all'), 3);
 	assert.equal(hAll.api.getCacheStats().totalSongs, 0);
+});
+
+test('local unencrypted track alignment persists to localStorage and hits cache on reload', async () => {
+	const localPath = 'C:\\Music\\demo.flac';
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'true';
+	const store = {
+		getState: () => ({
+			playing: {
+				trackFileType: 'local',
+				curPlaying: {
+					localTrack: { filename: localPath, encryptFile: false, title: 'Demo Song', artist: 'Demo Artist' },
+				},
+			},
+		}),
+		subscribe() {},
+	};
+	const loadApi = () => {
+		const window = { setTimeout() {}, clearTimeout() {} };
+		vm.runInNewContext(MAIN_BUNDLE, {
+			window,
+			localStorage: storage,
+			console,
+			Blob,
+			Event,
+			AbortController,
+			document: {
+				dispatchEvent() {},
+				getElementById: () => ({
+					_reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } },
+				}),
+			},
+			betterncm: { fs: { readFileBinary: async () => new Uint8Array(64).buffer } },
+			AudioContext: class {
+				async decodeAudioData() {
+					return { sampleRate: 16000, numberOfChannels: 1, length: 16000, getChannelData: () => new Float32Array(16000) };
+				}
+				async close() {}
+			},
+			fetch: async () => { throw new Error('unexpected fetch'); },
+		});
+		return window.rnpLyricAlignerBridge;
+	};
+
+	let fullCalls = 0;
+	const api1 = loadApi();
+	api1.neri.defaultNeriEngine.isReady = () => true;
+	api1.neri.defaultNeriEngine.alignFullAudio = async () => {
+		fullCalls += 1;
+		return new Map([[0, [{ start_char: 0, end_char: 2, start_ms: 1000, end_ms: 2500 }]]]);
+	};
+	const lines = [{ time: 1000, duration: 2000, originalLyric: '测试' }];
+	const r1 = await api1.alignLyrics({ songId: 'loc-demo', lines });
+	assert.equal(fullCalls, 1);
+	assert.ok(r1?.yrc?.lyric?.includes('测试'));
+
+	const stats = api1.getCacheStats();
+	assert.equal(stats.local, 1);
+	const list = api1.listCachedSongs();
+	assert.equal(list.length, 1);
+	assert.equal(list[0].mode, 'local');
+	assert.equal(list[0].songName, 'Demo Song');
+
+	// Reload fresh instance (empty memory cache): must hit persisted localStorage cache with 0 alignFullAudio calls
+	const api2 = loadApi();
+	api2.neri.defaultNeriEngine.isReady = () => true;
+	api2.neri.defaultNeriEngine.alignFullAudio = async () => {
+		fullCalls += 1;
+		return new Map();
+	};
+	const r2 = await api2.alignLyrics({ songId: 'loc-demo', lines });
+	assert.equal(fullCalls, 1, 'reloaded local track must hit persistent localStorage cache');
+	assert.equal(r2?.yrc?.lyric, r1?.yrc?.lyric);
+});
+
+function createMockIndexedDB() {
+	const dbs = new Map();
+	return {
+		open(name) {
+			const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+			setImmediate(() => {
+				let stores = dbs.get(name);
+				let isNew = false;
+				if (!stores) {
+					stores = new Map();
+					dbs.set(name, stores);
+					isNew = true;
+				}
+				const db = {
+					objectStoreNames: { contains: (s) => stores.has(s) },
+					createObjectStore: (s) => {
+						if (!stores.has(s)) stores.set(s, new Map());
+						return {};
+					},
+					close() {},
+					transaction(s) {
+						const map = stores.get(s) || new Map();
+						const makeReq = (fn) => {
+							const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+							setImmediate(() => {
+								r.result = fn();
+								r.onsuccess?.();
+							});
+							return r;
+						};
+						return {
+							objectStore() {
+								return {
+									get: (k) => makeReq(() => map.get(k)),
+									put: (v, k) => makeReq(() => { map.set(k, v); return k; }),
+									delete: (k) => makeReq(() => { map.delete(k); }),
+									clear: () => makeReq(() => { map.clear(); }),
+									getAllKeys: () => makeReq(() => [...map.keys()]),
+									getAll: () => makeReq(() => [...map.values()]),
+								};
+							},
+						};
+					},
+				};
+				req.result = db;
+				if (isNew) req.onupgradeneeded?.();
+				req.onsuccess?.();
+			});
+			return req;
+		},
+		_dump(dbName, storeName) {
+			return new Map(dbs.get(dbName)?.get(storeName) || []);
+		},
+	};
+}
+
+test('timing cache migrates localStorage to IndexedDB, stores >32 songs, and reloads cleanly', async () => {
+	const mockIdb = createMockIndexedDB();
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'true';
+	// Seed 1 pre-existing localStorage entry that must be migrated to IndexedDB
+	const legacySeedKey = 'hubertfa-lyrics-timing-v5-seed1-abc';
+	storage[legacySeedKey] = makeTimingEntry({ songId: 'seed1', songName: 'Migrated Song', mode: 'online', updatedAt: 100 });
+
+	const loadWithIdb = () => {
+		const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: 1 } }), subscribe() {} };
+		const window = { setTimeout() {}, clearTimeout() {} };
+		vm.runInNewContext(MAIN_BUNDLE, {
+			window,
+			localStorage: storage,
+			indexedDB: mockIdb,
+			console,
+			Blob,
+			Event,
+			AbortController,
+			document: {
+				dispatchEvent() {},
+				getElementById: () => ({ _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } }),
+			},
+			fetch: async () => { throw new Error('unexpected fetch'); },
+		});
+		return window.rnpLyricAlignerBridge;
+	};
+
+	const api1 = loadWithIdb();
+	await api1.waitForTimingCacheReady();
+	assert.equal(storage[legacySeedKey], undefined, 'migrated entry must be removed from localStorage');
+	assert.equal(api1.getCacheStats().totalSongs, 1);
+
+	// Save 40 songs via alignLyrics -> none evicted at 32
+	api1.neri.defaultNeriEngine.isReady = () => true;
+	const callbacks = new Map();
+	// Directly test via deleteCachedSong / getCacheStats / alignLyrics using a harness with channel
+	const channel = {
+		call() {},
+		registerCall: { __rnpMultiplexer: { addListener: (n, cb) => callbacks.set(n, cb), removeListener: (n) => callbacks.delete(n) } },
+	};
+	const loadWithChannel = (songIdRef) => {
+		const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: songIdRef.id } }), subscribe() {} };
+		const window = { setTimeout() {}, clearTimeout() {} };
+		vm.runInNewContext(MAIN_BUNDLE, {
+			window,
+			channel,
+			localStorage: storage,
+			indexedDB: mockIdb,
+			console,
+			Blob,
+			Event,
+			AbortController,
+			document: {
+				dispatchEvent() {},
+				getElementById: () => ({ _reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } } }),
+			},
+			fetch: async () => { throw new Error('unexpected fetch'); },
+		});
+		return window.rnpLyricAlignerBridge;
+	};
+
+	const songIdRef = { id: 1000 };
+	const apiW = loadWithChannel(songIdRef);
+	await apiW.waitForTimingCacheReady();
+	apiW.neri.defaultNeriEngine.isReady = () => true;
+	apiW.neri.defaultNeriEngine.alignLinePcm = async ({ lineStartMs }) => [
+		{ start_char: 0, end_char: 2, start_ms: lineStartMs, end_ms: lineStartMs + 500 },
+	];
+
+	for (let i = 0; i < 40; i += 1) {
+		songIdRef.id = 1000 + i;
+		const abort = new AbortController();
+		await apiW.alignLyrics({
+			songId: String(songIdRef.id),
+			lines: [{ time: 1000, duration: 1000, originalLyric: '测试' }],
+			signal: abort.signal,
+		});
+		callbacks.get('audioplayer.onPlayProgress')(songIdRef.id, 1.0);
+		callbacks.get('audioplayer.onAudioData')({ pts: 1000, data: new Int16Array(48 * 1000 * 2).buffer });
+		await new Promise((r) => setImmediate(r));
+		abort.abort();
+	}
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(apiW.getCacheStats().totalSongs, 41, 'IndexedDB cache must hold migrated song + all 40 songs (>32 limit)');
+	assert.equal(Object.keys(storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-')).length, 0, 'new entries must not pollute localStorage');
+
+	// Reload fresh instance backed by the same IndexedDB
+	const apiReload = loadWithIdb();
+	await apiReload.waitForTimingCacheReady();
+	assert.equal(apiReload.getCacheStats().totalSongs, 41);
+
+	const firstSongKey = apiReload.listCachedSongs().find((s) => s.songId === 'seed1').songKey;
+	assert.equal(apiReload.deleteCachedSong(firstSongKey), true);
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(mockIdb._dump('lyric-aligner-timings-db', 'timings').has(firstSongKey), false);
+
+	assert.equal(apiReload.clearCacheByCategory('online'), 40);
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(mockIdb._dump('lyric-aligner-timings-db', 'timings').size, 0);
 });

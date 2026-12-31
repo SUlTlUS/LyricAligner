@@ -158,7 +158,7 @@ test('layer 3: anti-jump defers overwriting currently-sung line while saving rea
 	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
 
 	// Real alignment MUST already be persisted even though UI display deferred
-	const savedKeys = Object.keys(h.storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-v4-'));
+	const savedKeys = Object.keys(h.storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-v5-'));
 	assert.equal(savedKeys.length, 1);
 	// Displayed YRC must still be predicted while cursor is inside line window
 	assert.equal(updates[updates.length - 1].yrc.lyric, predictedRow);
@@ -171,7 +171,7 @@ test('layer 3: anti-jump defers overwriting currently-sung line while saving rea
 	abort.abort();
 });
 
-test('cache versioning uses legacy fallback over prediction, prioritizes same-song reuse over legacy, and deletes old song keys after v4 save', async () => {
+test('cache versioning uses legacy fallback over prediction, prioritizes same-song reuse over legacy, and deletes old song keys after v5 save', async () => {
 	const storage = Object.create({
 		getItem(k) { return this[k] ?? null; },
 		setItem(k, v) { this[k] = v; },
@@ -245,7 +245,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 
 	const api1 = loadPlugin();
 	// Startup MUST preserve legacy keys so they can serve as Tier 3 fallback
-	assert.ok(storage['hubertfa-lyrics-timing-v3-789-old'], 'legacy key must be kept until v4 replaces it');
+	assert.ok(storage['hubertfa-lyrics-timing-v3-789-old'], 'legacy key must be kept until v5 replaces it');
 	assert.ok(storage['hubertfa-lyrics-timing-v3-999-other'], 'other song legacy key must be kept');
 
 	const lines = [
@@ -261,7 +261,7 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(updates1[0].source.legacyCache, true);
 	assert.equal(updates1[0].source.name, 'LyricAligner(模型 · 旧版缓存)');
 	assert.equal(updates1[0].source.predicted, undefined);
-	assert.ok(callbacks.size > 0, 'should still attach live watcher to generate v4 cache');
+	assert.ok(callbacks.size > 0, 'should still attach live watcher to generate v5 cache');
 
 	// Align line 0 -> Tier 2 (same-song reuse) MUST override line 1's legacy cache (25%/75% of 4000ms = 1000ms/3000ms)
 	callbacks.get('audioplayer.onPlayProgress')(789, 1.0);
@@ -274,20 +274,20 @@ test('cache versioning uses legacy fallback over prediction, prioritizes same-so
 	assert.equal(latestWords[0].duration, 1000);
 	assert.equal(latestWords[1].duration, 3000);
 
-	// After v4 cache is written, song 789's legacy v3 key is deleted; song 999's stays intact
-	const v4Keys = Object.keys(storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-v4-'));
-	assert.equal(v4Keys.length, 1);
-	const envelope = JSON.parse(storage[v4Keys[0]]);
-	assert.equal(envelope.version, 'v4');
+	// After v5 cache is written, song 789's legacy v3 key is deleted; song 999's stays intact
+	const v5Keys = Object.keys(storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-v5-'));
+	assert.equal(v5Keys.length, 1);
+	const envelope = JSON.parse(storage[v5Keys[0]]);
+	assert.equal(envelope.version, 'v5');
 	assert.equal(envelope.pluginVersion, api1.version);
 	assert.equal(envelope.alignVersion, 'neri-v3');
 	assert.equal(typeof envelope.updatedAt, 'number');
-	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v4 save');
+	assert.equal(storage['hubertfa-lyrics-timing-v3-789-old'], undefined, 'old key for 789 must be deleted after v5 save');
 	assert.ok(storage['hubertfa-lyrics-timing-v3-999-other'], 'old key for unrelated song 999 must stay');
 	assert.equal(alignCount, 1);
 
 	const api2 = loadPlugin();
-	// Brand-new song 555 with neither v4 nor legacy cache -> Tier 4 phoneme prediction
+	// Brand-new song 555 with neither v5 nor legacy cache -> Tier 4 phoneme prediction
 	playing.resourceTrackId = 555;
 	const updates3 = [];
 	const abort3 = new AbortController();
@@ -397,12 +397,12 @@ test('pure-frontend prediction uses Chinese bitmaps, English weights, and Japane
 	assert.equal(Object.keys(h.storage).filter((k) => k.startsWith('hubertfa-lyrics-timing-')).length, 0);
 });
 
-test('clearLegacyCache removes only legacy timing-v* entries while preserving current v4', () => {
+test('clearLegacyCache removes only legacy timing-v* entries while preserving current v5', () => {
 	const h = createHarness({
 		initialStorage: {
 			'hubertfa-lyrics-timing-v2-100-old': '[]',
 			'hubertfa-lyrics-timing-v3-200-old': JSON.stringify({ version: 'v3', alignVersion: '1', entries: [] }),
-			'hubertfa-lyrics-timing-v4-400-current': JSON.stringify({ version: 'v4', alignVersion: 'neri-v3', entries: [] }),
+			'hubertfa-lyrics-timing-v5-400-current': JSON.stringify({ version: 'v5', alignVersion: 'neri-v3', entries: [] }),
 		},
 	});
 
@@ -412,7 +412,7 @@ test('clearLegacyCache removes only legacy timing-v* entries while preserving cu
 	assert.equal(removed, 2);
 	assert.equal(h.api.getCacheStats().current, 1);
 	assert.equal(h.api.getCacheStats().legacy, 0);
-	assert.ok(h.storage['hubertfa-lyrics-timing-v4-400-current']);
+	assert.ok(h.storage['hubertfa-lyrics-timing-v5-400-current']);
 	assert.equal(h.storage['hubertfa-lyrics-timing-v2-100-old'], undefined);
 	assert.equal(h.storage['hubertfa-lyrics-timing-v3-200-old'], undefined);
 });
@@ -1809,11 +1809,11 @@ test('universal mode injectYrcIntoApiResponse handles colon fractional LRC, [off
 	assert.ok(Number(spLine2[2]) <= 3000, `expected interlude-bounded <= 3000ms, got ${spLine2[2]}ms`);
 });
 
-test('universal mode reuses same-song v4 model cache saved under different line index/hash by timestamp', () => {
+test('universal mode reuses same-song v5 model cache saved under different line index/hash by timestamp', () => {
 	const h = createHarness({
 		initialStorage: {
-			'hubertfa-lyrics-timing-v4-55555-otherhash': JSON.stringify({
-				version: 'v4',
+			'hubertfa-lyrics-timing-v5-55555-otherhash': JSON.stringify({
+				version: 'v5',
 				pluginVersion: '0.3.0',
 				alignVersion: '2',
 				updatedAt: Date.now(),
@@ -2296,12 +2296,12 @@ test('English syllable-level prediction splits multi-syllable words and preserve
 test('whole-word English model cache expands consistently into syllables while preserving pre-split syllables', async () => {
 	const songId = '555123';
 	const lineText = 'beautiful tomorrow';
-	const key = `hubertfa-lyrics-timing-v4-${songId}-legacyword`;
+	const key = `hubertfa-lyrics-timing-v5-${songId}-legacyword`;
 	const h = createHarness({
 		initialStorage: {
 			'hubertfa-lyrics-align-version': '3',
 			[key]: JSON.stringify({
-				version: 'v4',
+				version: 'v5',
 				alignVersion: '3',
 				updatedAt: Date.now(),
 				songId,
@@ -2327,12 +2327,12 @@ test('whole-word English model cache expands consistently into syllables while p
 	assert.equal(words[5].time + words[5].duration, 3400);
 
 	// Already-syllabified model spans (contiguous sub-word offsets) keep exact timestamps untouched
-	const sylKey = `hubertfa-lyrics-timing-v4-${songId}-presplit`;
+	const sylKey = `hubertfa-lyrics-timing-v5-${songId}-presplit`;
 	const h2 = createHarness({
 		initialStorage: {
 			'hubertfa-lyrics-align-version': '3',
 			[sylKey]: JSON.stringify({
-				version: 'v4',
+				version: 'v5',
 				alignVersion: '3',
 				updatedAt: Date.now(),
 				songId,

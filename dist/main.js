@@ -458,7 +458,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		}
 	}
 
-	const useLocalOnnx = localOnnxEnabled() && defaultNeriEngine.isReady();
+	const isLocalOnnxReady = () => localOnnxEnabled() && defaultNeriEngine.isReady();
 
 	if (online) {
 		jobs.sort((a, b) => a.start - b.start);
@@ -490,7 +490,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 						emitProgress(false);
 					}
 				};
-				if (!useLocalOnnx) {
+				if (!isLocalOnnxReady()) {
 					tryEnvelopeCalibrate();
 					return;
 				}
@@ -533,7 +533,8 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 				});
 				legacyKeys.length = 0;
 				showStatus('端侧在线对齐完成 ' + alignedByIndex.size + ' / ' + jobs.length + ' 行');
-				if (reusedCount > 0 || alignedByIndex.size === jobs.length) emitProgress(true);
+				newlyAlignedCount += 1;
+				emitProgress(reusedCount > 0 || alignedByIndex.size === jobs.length);
 				if (alignedByIndex.size === jobs.length) runtimeState.stopStream();
 			},
 		});
@@ -541,7 +542,32 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		return null;
 	}
 
-	if (useLocalOnnx && audioPath) {
+	if (isLocalOnnxReady() && audioPath) {
+		const localBaseName = String(audioPath).split(/[\\/]/).pop() || '本地歌曲';
+		const localCacheId = songIdStr || ('local-' + localBaseName);
+		const localKey = timingKey(localCacheId, audioPath + '::' + fingerprint + JSON.stringify(jobs.map((j) => j.length)) + enSylTag);
+		const localCache = loadTimings(localKey);
+		if (localCache.size > 0) {
+			for (const job of jobs) {
+				const row = localCache.get(job.idx);
+				if (Array.isArray(row) && row.length) {
+					alignedByIndex.set(job.idx, row);
+					applyChorusTemplate(job, row);
+				}
+			}
+			if (alignedByIndex.size > 0) {
+				const finalYrc = buildHubertFaYrc(lines, alignedByIndex);
+				if (finalYrc) {
+					setSongYrcCache(cacheKey, finalYrc);
+					const payload = { yrc: { lyric: finalYrc }, source: { name: 'LyricAligner(端侧)', externalAligner: true } };
+					if (finalYrc !== lastEmittedYrc) {
+						emitUpdate(payload);
+					}
+					showStatus('已从缓存载入 ' + alignedByIndex.size + ' 行');
+					return payload;
+				}
+			}
+		}
 		try {
 			let rawBytes = null;
 			if (typeof betterncm !== 'undefined' && typeof betterncm?.fs?.readFileBinary === 'function') {
@@ -575,6 +601,19 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 					newlyAlignedCount += 1;
 				}
 				if (alignedByIndex.size > 0) {
+					const lineTexts = {};
+					for (const [lIdx, lJob] of jobsByIndex.entries()) {
+						if (alignedByIndex.has(lIdx)) lineTexts[lIdx] = lJob.text;
+					}
+					saveTimings(localKey, alignedByIndex, [], {
+						songId: String(songId || localCacheId),
+						songName: songName || localBaseName,
+						artist,
+						mode: 'local',
+						lang: songLang,
+						totalLines: jobs.length,
+						lineTexts,
+					});
 					const finalYrc = buildHubertFaYrc(lines, alignedByIndex);
 					if (finalYrc) {
 						setSongYrcCache(cacheKey, finalYrc);
@@ -1217,6 +1256,203 @@ const {
 	emitLyricAlignerEvent,
 } = require('./config');
 
+const TIMING_DB_NAME = 'lyric-aligner-timings-db';
+const TIMING_DB_VERSION = 1;
+const TIMING_STORE_NAME = 'timings';
+const MAX_PERSISTED_TIMING_CACHE = 500;
+const idbTimingMirror = new Map();
+let idbEnabled = false;
+let idbInitPromise = null;
+
+const openTimingDb = () => new Promise((resolve, reject) => {
+	if (typeof indexedDB === 'undefined' || typeof indexedDB?.open !== 'function') {
+		resolve(null);
+		return;
+	}
+	const req = indexedDB.open(TIMING_DB_NAME, TIMING_DB_VERSION);
+	req.onupgradeneeded = () => {
+		const db = req.result;
+		if (!db.objectStoreNames.contains(TIMING_STORE_NAME)) {
+			db.createObjectStore(TIMING_STORE_NAME);
+		}
+	};
+	req.onsuccess = () => resolve(req.result);
+	req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+});
+
+const idbTimingPut = async (key, raw) => {
+	try {
+		const db = await openTimingDb();
+		if (!db) return false;
+		return await new Promise((resolve) => {
+			const tx = db.transaction(TIMING_STORE_NAME, 'readwrite');
+			const req = tx.objectStore(TIMING_STORE_NAME).put(String(raw), key);
+			req.onsuccess = () => { db.close(); resolve(true); };
+			req.onerror = () => { db.close(); resolve(false); };
+		});
+	} catch (_) {
+		return false;
+	}
+};
+
+const idbTimingDelete = async (key) => {
+	try {
+		const db = await openTimingDb();
+		if (!db) return false;
+		return await new Promise((resolve) => {
+			const tx = db.transaction(TIMING_STORE_NAME, 'readwrite');
+			const req = tx.objectStore(TIMING_STORE_NAME).delete(key);
+			req.onsuccess = () => { db.close(); resolve(true); };
+			req.onerror = () => { db.close(); resolve(false); };
+		});
+	} catch (_) {
+		return false;
+	}
+};
+
+const idbTimingClear = async () => {
+	try {
+		const db = await openTimingDb();
+		if (!db) return false;
+		return await new Promise((resolve) => {
+			const tx = db.transaction(TIMING_STORE_NAME, 'readwrite');
+			const req = tx.objectStore(TIMING_STORE_NAME).clear();
+			req.onsuccess = () => { db.close(); resolve(true); };
+			req.onerror = () => { db.close(); resolve(false); };
+		});
+	} catch (_) {
+		return false;
+	}
+};
+
+const initTimingIdb = () => {
+	if (idbInitPromise) return idbInitPromise;
+	if (typeof indexedDB === 'undefined' || typeof indexedDB?.open !== 'function') {
+		idbInitPromise = Promise.resolve(false);
+		return idbInitPromise;
+	}
+	idbInitPromise = (async () => {
+		try {
+			const db = await openTimingDb();
+			if (!db) return false;
+			await new Promise((resolve) => {
+				const tx = db.transaction(TIMING_STORE_NAME, 'readonly');
+				const store = tx.objectStore(TIMING_STORE_NAME);
+				if (typeof store.getAllKeys === 'function' && typeof store.getAll === 'function') {
+					const keysReq = store.getAllKeys();
+					const valsReq = store.getAll();
+					let keys = null;
+					let vals = null;
+					const done = () => {
+						if (keys !== null && vals !== null) {
+							for (let i = 0; i < keys.length; i += 1) {
+								if (typeof vals[i] === 'string' && !idbTimingMirror.has(String(keys[i]))) {
+									idbTimingMirror.set(String(keys[i]), vals[i]);
+								}
+							}
+							db.close();
+							resolve();
+						}
+					};
+					keysReq.onsuccess = () => { keys = keysReq.result || []; done(); };
+					valsReq.onsuccess = () => { vals = valsReq.result || []; done(); };
+					keysReq.onerror = () => { db.close(); resolve(); };
+					valsReq.onerror = () => { db.close(); resolve(); };
+				} else if (typeof store.openCursor === 'function') {
+					const req = store.openCursor();
+					req.onsuccess = () => {
+						const cur = req.result;
+						if (cur) {
+							if (typeof cur.value === 'string' && !idbTimingMirror.has(String(cur.key))) {
+								idbTimingMirror.set(String(cur.key), cur.value);
+							}
+							cur.continue();
+						} else {
+							db.close();
+							resolve();
+						}
+					};
+					req.onerror = () => { db.close(); resolve(); };
+				} else {
+					db.close();
+					resolve();
+				}
+			});
+			// Migrate existing localStorage timing entries into IndexedDB
+			const legacyLsPrefix = STORAGE_PREFIX + 'timing-';
+			const toMigrate = [];
+			try {
+				for (const k of Object.keys(localStorage)) {
+					if (!k.startsWith(legacyLsPrefix)) continue;
+					const raw = localStorage.getItem(k);
+					if (raw) toMigrate.push([k, raw]);
+				}
+			} catch (_) {}
+			for (const [k, raw] of toMigrate) {
+				if (!idbTimingMirror.has(k)) {
+					idbTimingMirror.set(k, raw);
+					await idbTimingPut(k, raw);
+				}
+				try { localStorage.removeItem(k); } catch (_) {}
+			}
+			idbEnabled = true;
+			return true;
+		} catch (_) {
+			return false;
+		}
+	})();
+	return idbInitPromise;
+};
+
+const waitForTimingCacheReady = () => idbInitPromise || Promise.resolve(false);
+
+const getTimingRaw = (key) => {
+	if (idbTimingMirror.has(key)) return idbTimingMirror.get(key);
+	try {
+		return localStorage.getItem(key);
+	} catch (_) {
+		return null;
+	}
+};
+
+const getAllTimingEntries = () => {
+	const map = new Map();
+	const prefix = STORAGE_PREFIX + 'timing-';
+	try {
+		for (const k of Object.keys(localStorage)) {
+			if (!k.startsWith(prefix)) continue;
+			const raw = localStorage.getItem(k);
+			if (raw !== null && raw !== undefined) map.set(k, raw);
+		}
+	} catch (_) {}
+	for (const [k, raw] of idbTimingMirror.entries()) {
+		if (k.startsWith(prefix)) map.set(k, raw);
+	}
+	return map;
+};
+
+const removeTimingKeyEverywhere = (key) => {
+	idbTimingMirror.delete(key);
+	if (idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function')) {
+		idbTimingDelete(key);
+	}
+	try { localStorage.removeItem(key); } catch (_) {}
+};
+
+const clearAllTimingStorage = () => {
+	idbTimingMirror.clear();
+	if (idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function')) {
+		idbTimingClear();
+	}
+	try {
+		for (const k of Object.keys(localStorage)) {
+			if (k.startsWith(STORAGE_PREFIX + 'timing-')) localStorage.removeItem(k);
+		}
+	} catch (_) {}
+};
+
+initTimingIdb();
+
 const timingKey = (songId, fingerprint) => {
 	let h = 2166136261;
 	for (let i = 0; i < fingerprint.length; i++) h = Math.imul(h ^ fingerprint.charCodeAt(i), 16777619);
@@ -1225,8 +1461,6 @@ const timingKey = (songId, fingerprint) => {
 
 const saveTimings = (key, aligned, legacyKeys = [], meta = null) => {
 	try {
-		const keys = Object.keys(localStorage).filter(k => k.startsWith(timingPrefix) && k !== key);
-		while (keys.length >= MAX_SONG_YRC_CACHE) localStorage.removeItem(keys.shift());
 		const envelope = {
 			version: TIMING_CACHE_VERSION,
 			pluginVersion: PLUGIN_VERSION,
@@ -1243,9 +1477,33 @@ const saveTimings = (key, aligned, legacyKeys = [], meta = null) => {
 			if (Number(meta.totalLines) > 0) envelope.totalLines = Number(meta.totalLines);
 			if (meta.lineTexts && typeof meta.lineTexts === 'object') envelope.lineTexts = meta.lineTexts;
 		}
-		localStorage.setItem(key, JSON.stringify(envelope));
+		const serialized = JSON.stringify(envelope);
+		const useIdb = idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function');
+		if (useIdb) {
+			idbTimingMirror.set(key, serialized);
+			idbTimingPut(key, serialized);
+			try { localStorage.removeItem(key); } catch (_) {}
+			if (idbTimingMirror.size > MAX_PERSISTED_TIMING_CACHE) {
+				const ranked = [];
+				for (const [ek, raw] of idbTimingMirror.entries()) {
+					if (ek === key) continue;
+					let ts = 0;
+					try { ts = Number(JSON.parse(raw)?.updatedAt) || 0; } catch (_) {}
+					ranked.push([ek, ts]);
+				}
+				ranked.sort((a, b) => a[1] - b[1]);
+				while (idbTimingMirror.size > MAX_PERSISTED_TIMING_CACHE && ranked.length > 0) {
+					const [evictKey] = ranked.shift();
+					removeTimingKeyEverywhere(evictKey);
+				}
+			}
+		} else {
+			const keys = Object.keys(localStorage).filter(k => k.startsWith(timingPrefix) && k !== key);
+			while (keys.length >= MAX_SONG_YRC_CACHE) localStorage.removeItem(keys.shift());
+			localStorage.setItem(key, serialized);
+		}
 		for (const oldKey of legacyKeys) {
-			if (oldKey && oldKey !== key) localStorage.removeItem(oldKey);
+			if (oldKey && oldKey !== key) removeTimingKeyEverywhere(oldKey);
 		}
 	} catch (_) { /* A full storage quota should not stop live updates. */ }
 };
@@ -1266,7 +1524,7 @@ const parseTimingEntries = (raw) => {
 
 const loadTimings = (key) => {
 	try {
-		const parsed = parseTimingEntries(localStorage.getItem(key));
+		const parsed = parseTimingEntries(getTimingRaw(key));
 		if (!parsed || parsed.version !== TIMING_CACHE_VERSION) return new Map();
 		return new Map(parsed.entries);
 	} catch (_) {
@@ -1301,19 +1559,20 @@ const loadLegacyTimings = (songId, currentKey, jobsByIndex) => {
 		const currentSuffix = currentKey.slice(timingPrefix.length);
 		const prefixRe = new RegExp('^' + STORAGE_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + 'timing-v(\\d+)-' + String(songId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '-');
 		const candidates = [];
-		for (const k of Object.keys(localStorage)) {
+		const allEntries = getAllTimingEntries();
+		for (const [k, raw] of allEntries.entries()) {
 			if (k.startsWith(timingPrefix)) continue;
 			const m = k.match(prefixRe);
 			if (!m) continue;
 			const ver = Number(m[1]) || 0;
 			const suffix = k.slice((STORAGE_PREFIX + 'timing-v' + m[1] + '-').length);
-			candidates.push({ key: k, ver, exact: suffix === currentSuffix ? 1 : 0 });
+			candidates.push({ key: k, ver, exact: suffix === currentSuffix ? 1 : 0, raw });
 			keys.push(k);
 		}
 		candidates.sort((a, b) => (b.ver - a.ver) || (b.exact - a.exact));
 		for (const item of candidates) {
 			try {
-				const parsed = parseTimingEntries(localStorage.getItem(item.key));
+				const parsed = parseTimingEntries(item.raw);
 				if (parsed) mergeEntries(parsed.entries);
 			} catch (_) { /* ignore damaged legacy entry */ }
 		}
@@ -1335,13 +1594,14 @@ const loadCurrentVersionTimingsByTime = (songId, excludeKey, jobs) => {
 		&& row.every((s) => Number.isFinite(Number(s?.end_char)) && Number(s.end_char) <= job.text.length)
 	);
 	try {
+		const allEntries = getAllTimingEntries();
 		const keys = [];
-		for (const k of Object.keys(localStorage)) {
+		for (const k of allEntries.keys()) {
 			if (k !== excludeKey && k.startsWith(songPrefix)) keys.push(k);
 		}
 		for (const k of keys) {
 			try {
-				const parsed = parseTimingEntries(localStorage.getItem(k));
+				const parsed = parseTimingEntries(allEntries.get(k));
 				if (!parsed || parsed.version !== TIMING_CACHE_VERSION) continue;
 				for (const pair of parsed.entries) {
 					if (!Array.isArray(pair) || pair.length < 2) continue;
@@ -1376,9 +1636,8 @@ const getCacheStats = () => {
 	let totalLines = 0;
 	let totalBytes = 0;
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
-			const raw = localStorage.getItem(k) || '';
+		for (const [k, rawVal] of getAllTimingEntries().entries()) {
+			const raw = rawVal || '';
 			totalBytes += raw.length;
 			const parsed = parseTimingEntries(raw);
 			const entries = parsed?.entries || [];
@@ -1413,9 +1672,7 @@ const listCachedSongs = () => {
 	const songs = [];
 	const keyIdRe = new RegExp('^' + STORAGE_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + 'timing-v\\d+-([^-]+)-');
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
-			const raw = localStorage.getItem(k);
+		for (const [k, raw] of getAllTimingEntries().entries()) {
 			if (!raw) continue;
 			let parsed = null;
 			try { parsed = JSON.parse(raw); } catch (_) {}
@@ -1450,12 +1707,10 @@ const listCachedSongs = () => {
 const deleteCachedSong = (songKey) => {
 	const key = String(songKey ?? '');
 	if (!key || !key.startsWith(STORAGE_PREFIX + 'timing-')) return false;
-	try {
-		if (localStorage.getItem(key) === null) return false;
-		localStorage.removeItem(key);
-	} catch (_) {
-		return false;
-	}
+	const raw = getTimingRaw(key);
+	if (raw === null || raw === undefined) return false;
+	removeTimingKeyEverywhere(key);
+	songYrcCache.clear();
 	emitLyricAlignerEvent(LA_EVENTS.CACHE_CLEARED, {
 		scope: 'keys',
 		keys: [key],
@@ -1467,11 +1722,10 @@ const deleteCachedSong = (songKey) => {
 const clearLegacyCache = () => {
 	let removed = 0;
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
-			const parsed = parseTimingEntries(localStorage.getItem(k));
+		for (const [k, raw] of getAllTimingEntries().entries()) {
+			const parsed = parseTimingEntries(raw);
 			if (isLegacyTimingKey(k, parsed)) {
-				localStorage.removeItem(k);
+				removeTimingKeyEverywhere(k);
 				removed += 1;
 			}
 		}
@@ -1493,25 +1747,23 @@ const clearCacheByCategory = (category) => {
 
 	let removed = 0;
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
+		for (const [k, raw] of getAllTimingEntries().entries()) {
 			if (cat === 'all') {
-				localStorage.removeItem(k);
+				removeTimingKeyEverywhere(k);
 				removed += 1;
 				continue;
 			}
-			const raw = localStorage.getItem(k);
 			let parsed = null;
 			try { parsed = JSON.parse(raw || ''); } catch (_) {}
 			const mode = (parsed && typeof parsed === 'object' && parsed.mode === 'local') ? 'local' : 'online';
 			if (mode === cat) {
-				localStorage.removeItem(k);
+				removeTimingKeyEverywhere(k);
 				removed += 1;
 			}
 		}
 	} catch (_) { /* ignore storage errors */ }
 
-	if (cat === 'all') {
+	if (cat === 'all' || cat === 'local') {
 		songYrcCache.clear();
 	}
 	if (removed > 0 || cat === 'all') {
@@ -1537,6 +1789,8 @@ module.exports = {
 	deleteCachedSong,
 	clearLegacyCache,
 	clearCacheByCategory,
+	clearAllTimingStorage,
+	waitForTimingCacheReady,
 };
 
 		},
@@ -1660,7 +1914,7 @@ const setSongYrcCache = (key, yrc) => {
 
 const PLUGIN_VERSION = '1.0.0';
 const API_VERSION = 1;
-const TIMING_CACHE_VERSION = 'v4';
+const TIMING_CACHE_VERSION = 'v5';
 const timingPrefix = STORAGE_PREFIX + 'timing-' + TIMING_CACHE_VERSION + '-';
 
 const showStatus = message => {
@@ -2228,6 +2482,8 @@ const {
 	deleteCachedSong,
 	clearLegacyCache,
 	clearCacheByCategory,
+	clearAllTimingStorage,
+	waitForTimingCacheReady,
 } = require('./cache');
 const {
 	amllTtmlCache,
@@ -2333,6 +2589,7 @@ window.rnpLyricAlignerBridge = {
 	listCachedSongs,
 	deleteCachedSong,
 	clearCacheByCategory,
+	waitForTimingCacheReady,
 	neri: {
 		resampleTo16kMono,
 		computeLogMelWindow,
@@ -2355,9 +2612,7 @@ window.rnpLyricAlignerBridge = {
 		songYrcCache.clear();
 		amllTtmlCache.clear();
 		externalPlatformCache.clear();
-		for (const key of Object.keys(localStorage)) {
-			if (key.startsWith(STORAGE_PREFIX + 'timing-')) localStorage.removeItem(key);
-		}
+		clearAllTimingStorage();
 		emitLyricAlignerEvent(LA_EVENTS.CACHE_CLEARED, {
 			scope: 'all',
 			shouldReloadLyrics: true,
@@ -2410,6 +2665,16 @@ const DB_VERSION = 1;
 const STORE_NAME = 'blobs';
 const KEY_MODEL = 'model';
 const KEY_PRON = 'pron';
+const KEY_ORT_JS = 'ort-js';
+const KEY_ORT_WASM_SIMD = 'ort-wasm-simd';
+const isValidWasmMagic = (bytes) => (
+	Boolean(bytes)
+	&& bytes.byteLength >= 8
+	&& bytes[0] === 0x00 // \0
+	&& bytes[1] === 0x61 // a
+	&& bytes[2] === 0x73 // s
+	&& bytes[3] === 0x6d // m
+);
 const getModelCacheKey = (variant = getOnnxModelVariant()) => (variant === 'fp32' ? 'model-fp32' : 'model-int8');
 const getLocalModelFilenames = (variant = getOnnxModelVariant()) => (
 	variant === 'fp32'
@@ -2538,6 +2803,26 @@ const cacheHas = async (key) => {
 	if (memCache.has(key)) return true;
 	const hit = await cacheGet(key);
 	return Boolean(hit && hit.byteLength > 0);
+};
+
+const cacheDelete = async (key) => {
+	memCache.delete(key);
+	try {
+		const db = await openCacheDb();
+		if (!db) return;
+		await new Promise((resolve) => {
+			const tx = db.transaction(STORE_NAME, 'readwrite');
+			const req = tx.objectStore(STORE_NAME).delete(key);
+			req.onsuccess = () => {
+				db.close();
+				resolve();
+			};
+			req.onerror = () => {
+				db.close();
+				resolve();
+			};
+		});
+	} catch (_) {}
 };
 
 const cacheClear = async () => {
@@ -2713,57 +2998,110 @@ const fetchScriptText = async (src, timeoutMs = 20000) => {
 	}
 };
 
-const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_PATHS } = {}) => {
+const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_PATHS, fetchImpl, forceDownload = false } = {}) => {
 	let ort = (typeof window !== 'undefined' && window?.ort) ? window.ort : null;
 	if (!ort?.InferenceSession) {
 		const localOrt = await tryLoadLocalOrtWeb();
 		if (localOrt) return localOrt;
 
-		const candidates = [];
 		const customUrl = String(ortUrl ?? '').trim();
+		const jsCandidates = [];
+		const wasmCandidates = [];
 		if (customUrl && customUrl !== DEFAULT_ORT_URL) {
-			candidates.push({
-				scriptUrl: customUrl,
-				wasmBase: wasmPaths || customUrl.replace(/[^/]+$/, ''),
-			});
+			const base = wasmPaths || customUrl.replace(/[^/]+$/, '');
+			jsCandidates.push(customUrl);
+			wasmCandidates.push((base.endsWith('/') ? base : base + '/') + 'ort-wasm-simd.wasm');
 		}
 		for (const base of ORT_CDN_BASES) {
-			candidates.push({ scriptUrl: base + 'ort.min.js', wasmBase: base });
+			const b = base.endsWith('/') ? base : base + '/';
+			if (!jsCandidates.includes(b + 'ort.min.js')) jsCandidates.push(b + 'ort.min.js');
+			if (!wasmCandidates.includes(b + 'ort-wasm-simd.wasm')) wasmCandidates.push(b + 'ort-wasm-simd.wasm');
 		}
-		let loadedBase = wasmPaths;
-		let lastErr = null;
-		for (const cand of candidates) {
+
+		// 1. Load & persist ort.min.js in IndexedDB
+		const cachedJsBytes = forceDownload ? null : await cacheGet(KEY_ORT_JS);
+		if (cachedJsBytes && cachedJsBytes.byteLength >= 1000) {
 			try {
-				emitStatus({ state: 'loading', message: '正在加载运行组件…' });
-				// Prefer fetch+eval to bypass strict script-src CSP in Electron/CEF
-				try {
-					const code = await fetchScriptText(cand.scriptUrl);
-					if (evalOrtScriptText(code)) {
-						ort = window.ort;
-						loadedBase = cand.wasmBase;
-						break;
-					}
-				} catch (_) {
-					if (typeof document !== 'undefined' && document?.head && typeof document.createElement === 'function') {
-						await loadScriptOnce(cand.scriptUrl);
-						ort = typeof window !== 'undefined' ? window.ort : null;
-						if (ort?.InferenceSession) {
-							loadedBase = cand.wasmBase;
-							break;
-						}
-					}
+				const code = new TextDecoder('utf-8').decode(cachedJsBytes);
+				if (evalOrtScriptText(code)) ort = window.ort;
+			} catch (_) {}
+		}
+		if (!ort?.InferenceSession) {
+			let lastErr = null;
+			try {
+				const jsBytes = await downloadFromCandidateUrls(jsCandidates, fetchImpl, {
+					label: '运行脚本',
+					localFilename: 'ort.min.js',
+					validate: (b) => b.byteLength >= 1000,
+					allowText: true,
+					connectTimeoutMs: 15000,
+					stallTimeoutMs: 25000,
+				});
+				const code = new TextDecoder('utf-8').decode(jsBytes);
+				if (evalOrtScriptText(code)) {
+					ort = window.ort;
+					await cachePut(KEY_ORT_JS, jsBytes);
 				}
 			} catch (err) {
 				lastErr = err;
 			}
+			if (!ort?.InferenceSession && typeof document !== 'undefined' && document?.head && typeof document.createElement === 'function') {
+				for (const scriptUrl of jsCandidates) {
+					try {
+						emitStatus({ state: 'loading', message: '正在加载运行脚本…' });
+						await loadScriptOnce(scriptUrl);
+						if (window.ort?.InferenceSession) {
+							ort = window.ort;
+							break;
+						}
+					} catch (err) {
+						lastErr = err;
+					}
+				}
+			}
+			if (!ort?.InferenceSession) {
+				throw lastErr || new Error('onnxruntime-web 加载失败（所有镜像均不可用）');
+			}
 		}
-		if (!ort?.InferenceSession) {
-			throw lastErr || new Error('onnxruntime-web 加载失败（所有镜像均不可用）');
+
+		// 2. Load & persist ort-wasm-simd.wasm in IndexedDB and expose via Blob URL
+		let wasmConfigured = false;
+		if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob === 'function') {
+			let wasmBytes = forceDownload ? null : await cacheGet(KEY_ORT_WASM_SIMD);
+			if (!wasmBytes || !isValidWasmMagic(wasmBytes)) {
+				wasmBytes = forceDownload ? null : await readBetterncmLocalBinary(`${LOCAL_MODELS_DIR}/ort-wasm-simd.wasm`);
+				if (wasmBytes && isValidWasmMagic(wasmBytes)) {
+					await cachePut(KEY_ORT_WASM_SIMD, wasmBytes);
+				} else {
+					wasmBytes = null;
+				}
+			}
+			if (!wasmBytes) {
+				wasmBytes = await downloadFromCandidateUrls(wasmCandidates, fetchImpl, {
+					label: '运行组件',
+					localFilename: 'ort-wasm-simd.wasm',
+					validate: isValidWasmMagic,
+					connectTimeoutMs: 15000,
+					stallTimeoutMs: 30000,
+				});
+				await cachePut(KEY_ORT_WASM_SIMD, wasmBytes);
+			}
+			if (wasmBytes && isValidWasmMagic(wasmBytes) && ort.env?.wasm) {
+				const blobUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
+				ort.env.wasm.wasmPaths = {
+					'ort-wasm-simd.wasm': blobUrl,
+					'ort-wasm.wasm': blobUrl,
+				};
+				wasmConfigured = true;
+			}
 		}
+
 		if (ort.env?.wasm) {
 			ort.env.wasm.numThreads = 1;
 			ort.env.wasm.simd = true;
-			ort.env.wasm.wasmPaths = loadedBase;
+			if (!wasmConfigured) {
+				ort.env.wasm.wasmPaths = wasmPaths || ORT_CDN_BASES[0];
+			}
 		}
 		return ort;
 	}
@@ -2783,6 +3121,24 @@ const looksLikeHtml = (bytes) => {
 	const head = String.fromCharCode(...Array.from(bytes.subarray(0, 16))).trimStart().toLowerCase();
 	return head.startsWith('<!doc') || head.startsWith('<html') || head.startsWith('<head') || head.startsWith('<body');
 };
+
+const looksLikeJsonError = (bytes) => {
+	if (!bytes || !bytes.byteLength) return false;
+	const limit = Math.min(bytes.byteLength, 32);
+	for (let i = 0; i < limit; i += 1) {
+		const c = bytes[i];
+		if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) continue;
+		return c === 0x7b || c === 0x5b; // '{' or '['
+	}
+	return false;
+};
+
+const isValidOnnxModelBytes = (bytes, { minBytes = 500 * 1024 } = {}) => (
+	Boolean(bytes)
+	&& bytes.byteLength >= minBytes
+	&& !looksLikeHtml(bytes)
+	&& !looksLikeJsonError(bytes)
+);
 
 const downloadViaBetterncmCurl = async (candidates, localFilename, { validate, label = '资源' } = {}) => {
 	if (typeof betterncm === 'undefined' || typeof betterncm?.app?.exec !== 'function' || typeof betterncm?.fs?.readFile !== 'function') {
@@ -2848,10 +3204,9 @@ const downloadViaBetterncmCurl = async (candidates, localFilename, { validate, l
 	return null;
 };
 
-const downloadBinary = async (url, fetchImpl, { validate, label = '资源', localFilename = '', connectTimeoutMs = 15000, stallTimeoutMs = 30000 } = {}) => {
+const downloadFromCandidateUrls = async (candidates, fetchImpl, { validate, label = '资源', localFilename = '', allowText = false, connectTimeoutMs = 15000, stallTimeoutMs = 30000 } = {}) => {
 	const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
-	const candidates = buildMirrorDownloadUrls(url);
-	if (!candidates.length) throw new Error(`未配置${label} URL`);
+	if (!Array.isArray(candidates) || !candidates.length) throw new Error(`未配置${label} URL`);
 
 	const errors = [];
 	if (fn) {
@@ -2921,7 +3276,7 @@ const downloadBinary = async (url, fetchImpl, { validate, label = '资源', loca
 					errors.push(`${host}: 返回空文件`);
 					continue;
 				}
-				if (looksLikeHtml(bytes) || (typeof validate === 'function' && !validate(bytes))) {
+				if (looksLikeHtml(bytes) || (!allowText && looksLikeJsonError(bytes)) || (typeof validate === 'function' && !validate(bytes))) {
 					errors.push(`${host}: 返回无效内容`);
 					continue;
 				}
@@ -2944,6 +3299,10 @@ const downloadBinary = async (url, fetchImpl, { validate, label = '资源', loca
 	}
 	throw new Error(`${label}下载失败（已尝试 ${candidates.length} 个源）：${errors.slice(0, 3).join(' | ')}`);
 };
+
+const downloadBinary = async (url, fetchImpl, opts = {}) => (
+	downloadFromCandidateUrls(buildMirrorDownloadUrls(url), fetchImpl, opts)
+);
 
 const isValidPronMagic = (bytes) => (
 	Boolean(bytes)
@@ -2982,9 +3341,17 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 	initPromise = (async () => {
 		try {
 			emitStatus({ state: 'loading', variant: activeVariant, message: `正在准备${variantLabel}…` });
+			const minModelBytes = fetchImpl ? 4 : 500 * 1024;
 			let modelBytes = forceDownload ? null : await cacheGet(modelKey);
+			if (modelBytes && !isValidOnnxModelBytes(modelBytes, { minBytes: minModelBytes })) {
+				await cacheDelete(modelKey);
+				modelBytes = null;
+			}
 			if (!modelBytes || !modelBytes.byteLength) {
-				const localModel = forceDownload ? null : await readLocalAssetFromBetterNcm(getLocalModelFilenames(activeVariant));
+				const localModel = forceDownload ? null : await readLocalAssetFromBetterNcm(
+					getLocalModelFilenames(activeVariant),
+					(b) => isValidOnnxModelBytes(b, { minBytes: minModelBytes }),
+				);
 				if (localModel) {
 					modelBytes = localModel.bytes;
 					await cachePut(modelKey, modelBytes);
@@ -3000,6 +3367,7 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 					modelBytes = await downloadBinary(modelUrl, fetchImpl, {
 						label: variantLabel,
 						localFilename: activeVariant === 'fp32' ? 'nla-t-v3-fp32.onnx' : 'nla-t-v3-int8.onnx',
+						validate: (b) => isValidOnnxModelBytes(b, { minBytes: minModelBytes }),
 					});
 					await cachePut(modelKey, modelBytes);
 				}
@@ -3025,11 +3393,22 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 			}
 			emitStatus({ variant: activeVariant, hasPron: true, state: 'loading', message: '正在加载运行组件…' });
 
-			const ort = await loadOrtWeb({ ortUrl, wasmPaths });
+			const ort = await loadOrtWeb({ ortUrl, wasmPaths, fetchImpl, forceDownload });
 			emitStatus({ variant: activeVariant, ortLoaded: true, state: 'loading', message: '正在启动对齐引擎…' });
-			const session = await ort.InferenceSession.create(modelBytes, {
-				executionProviders: ['wasm'],
-			});
+			let session;
+			try {
+				session = await ort.InferenceSession.create(modelBytes, {
+					executionProviders: ['wasm'],
+				});
+			} catch (err) {
+				const msg = String(err?.message || err);
+				if (!/fetching of the wasm|no available backend/i.test(msg)) {
+					await cacheDelete(modelKey);
+					emitStatus({ hasModel: false });
+					throw new Error('模型文件损坏或不完整，已自动清理缓存，请重新点击「下载 / 加载」');
+				}
+				throw err;
+			}
 			const inputName = session.inputNames?.[0] || 'mel';
 			const outputName = session.outputNames?.[0] || 'output';
 
@@ -3090,9 +3469,9 @@ const decodeAudioTo16kMono = async (arrayBuffer) => {
 	}
 	const ctx = new Ctx();
 	try {
-		const copy = arrayBuffer instanceof ArrayBuffer
-			? arrayBuffer.slice(0)
-			: arrayBuffer.buffer.slice(arrayBuffer.byteOffset, arrayBuffer.byteOffset + arrayBuffer.byteLength);
+		const copy = (arrayBuffer?.buffer && typeof arrayBuffer.buffer.slice === 'function')
+			? arrayBuffer.buffer.slice(arrayBuffer.byteOffset || 0, (arrayBuffer.byteOffset || 0) + (arrayBuffer.byteLength || 0))
+			: arrayBuffer.slice(0);
 		const audioBuf = await ctx.decodeAudioData(copy);
 		const numCh = Math.max(1, audioBuf.numberOfChannels || 1);
 		const len = audioBuf.length || 0;

@@ -11,6 +11,203 @@ const {
 	emitLyricAlignerEvent,
 } = require('./config');
 
+const TIMING_DB_NAME = 'lyric-aligner-timings-db';
+const TIMING_DB_VERSION = 1;
+const TIMING_STORE_NAME = 'timings';
+const MAX_PERSISTED_TIMING_CACHE = 500;
+const idbTimingMirror = new Map();
+let idbEnabled = false;
+let idbInitPromise = null;
+
+const openTimingDb = () => new Promise((resolve, reject) => {
+	if (typeof indexedDB === 'undefined' || typeof indexedDB?.open !== 'function') {
+		resolve(null);
+		return;
+	}
+	const req = indexedDB.open(TIMING_DB_NAME, TIMING_DB_VERSION);
+	req.onupgradeneeded = () => {
+		const db = req.result;
+		if (!db.objectStoreNames.contains(TIMING_STORE_NAME)) {
+			db.createObjectStore(TIMING_STORE_NAME);
+		}
+	};
+	req.onsuccess = () => resolve(req.result);
+	req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+});
+
+const idbTimingPut = async (key, raw) => {
+	try {
+		const db = await openTimingDb();
+		if (!db) return false;
+		return await new Promise((resolve) => {
+			const tx = db.transaction(TIMING_STORE_NAME, 'readwrite');
+			const req = tx.objectStore(TIMING_STORE_NAME).put(String(raw), key);
+			req.onsuccess = () => { db.close(); resolve(true); };
+			req.onerror = () => { db.close(); resolve(false); };
+		});
+	} catch (_) {
+		return false;
+	}
+};
+
+const idbTimingDelete = async (key) => {
+	try {
+		const db = await openTimingDb();
+		if (!db) return false;
+		return await new Promise((resolve) => {
+			const tx = db.transaction(TIMING_STORE_NAME, 'readwrite');
+			const req = tx.objectStore(TIMING_STORE_NAME).delete(key);
+			req.onsuccess = () => { db.close(); resolve(true); };
+			req.onerror = () => { db.close(); resolve(false); };
+		});
+	} catch (_) {
+		return false;
+	}
+};
+
+const idbTimingClear = async () => {
+	try {
+		const db = await openTimingDb();
+		if (!db) return false;
+		return await new Promise((resolve) => {
+			const tx = db.transaction(TIMING_STORE_NAME, 'readwrite');
+			const req = tx.objectStore(TIMING_STORE_NAME).clear();
+			req.onsuccess = () => { db.close(); resolve(true); };
+			req.onerror = () => { db.close(); resolve(false); };
+		});
+	} catch (_) {
+		return false;
+	}
+};
+
+const initTimingIdb = () => {
+	if (idbInitPromise) return idbInitPromise;
+	if (typeof indexedDB === 'undefined' || typeof indexedDB?.open !== 'function') {
+		idbInitPromise = Promise.resolve(false);
+		return idbInitPromise;
+	}
+	idbInitPromise = (async () => {
+		try {
+			const db = await openTimingDb();
+			if (!db) return false;
+			await new Promise((resolve) => {
+				const tx = db.transaction(TIMING_STORE_NAME, 'readonly');
+				const store = tx.objectStore(TIMING_STORE_NAME);
+				if (typeof store.getAllKeys === 'function' && typeof store.getAll === 'function') {
+					const keysReq = store.getAllKeys();
+					const valsReq = store.getAll();
+					let keys = null;
+					let vals = null;
+					const done = () => {
+						if (keys !== null && vals !== null) {
+							for (let i = 0; i < keys.length; i += 1) {
+								if (typeof vals[i] === 'string' && !idbTimingMirror.has(String(keys[i]))) {
+									idbTimingMirror.set(String(keys[i]), vals[i]);
+								}
+							}
+							db.close();
+							resolve();
+						}
+					};
+					keysReq.onsuccess = () => { keys = keysReq.result || []; done(); };
+					valsReq.onsuccess = () => { vals = valsReq.result || []; done(); };
+					keysReq.onerror = () => { db.close(); resolve(); };
+					valsReq.onerror = () => { db.close(); resolve(); };
+				} else if (typeof store.openCursor === 'function') {
+					const req = store.openCursor();
+					req.onsuccess = () => {
+						const cur = req.result;
+						if (cur) {
+							if (typeof cur.value === 'string' && !idbTimingMirror.has(String(cur.key))) {
+								idbTimingMirror.set(String(cur.key), cur.value);
+							}
+							cur.continue();
+						} else {
+							db.close();
+							resolve();
+						}
+					};
+					req.onerror = () => { db.close(); resolve(); };
+				} else {
+					db.close();
+					resolve();
+				}
+			});
+			// Migrate existing localStorage timing entries into IndexedDB
+			const legacyLsPrefix = STORAGE_PREFIX + 'timing-';
+			const toMigrate = [];
+			try {
+				for (const k of Object.keys(localStorage)) {
+					if (!k.startsWith(legacyLsPrefix)) continue;
+					const raw = localStorage.getItem(k);
+					if (raw) toMigrate.push([k, raw]);
+				}
+			} catch (_) {}
+			for (const [k, raw] of toMigrate) {
+				if (!idbTimingMirror.has(k)) {
+					idbTimingMirror.set(k, raw);
+					await idbTimingPut(k, raw);
+				}
+				try { localStorage.removeItem(k); } catch (_) {}
+			}
+			idbEnabled = true;
+			return true;
+		} catch (_) {
+			return false;
+		}
+	})();
+	return idbInitPromise;
+};
+
+const waitForTimingCacheReady = () => idbInitPromise || Promise.resolve(false);
+
+const getTimingRaw = (key) => {
+	if (idbTimingMirror.has(key)) return idbTimingMirror.get(key);
+	try {
+		return localStorage.getItem(key);
+	} catch (_) {
+		return null;
+	}
+};
+
+const getAllTimingEntries = () => {
+	const map = new Map();
+	const prefix = STORAGE_PREFIX + 'timing-';
+	try {
+		for (const k of Object.keys(localStorage)) {
+			if (!k.startsWith(prefix)) continue;
+			const raw = localStorage.getItem(k);
+			if (raw !== null && raw !== undefined) map.set(k, raw);
+		}
+	} catch (_) {}
+	for (const [k, raw] of idbTimingMirror.entries()) {
+		if (k.startsWith(prefix)) map.set(k, raw);
+	}
+	return map;
+};
+
+const removeTimingKeyEverywhere = (key) => {
+	idbTimingMirror.delete(key);
+	if (idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function')) {
+		idbTimingDelete(key);
+	}
+	try { localStorage.removeItem(key); } catch (_) {}
+};
+
+const clearAllTimingStorage = () => {
+	idbTimingMirror.clear();
+	if (idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function')) {
+		idbTimingClear();
+	}
+	try {
+		for (const k of Object.keys(localStorage)) {
+			if (k.startsWith(STORAGE_PREFIX + 'timing-')) localStorage.removeItem(k);
+		}
+	} catch (_) {}
+};
+
+initTimingIdb();
+
 const timingKey = (songId, fingerprint) => {
 	let h = 2166136261;
 	for (let i = 0; i < fingerprint.length; i++) h = Math.imul(h ^ fingerprint.charCodeAt(i), 16777619);
@@ -19,8 +216,6 @@ const timingKey = (songId, fingerprint) => {
 
 const saveTimings = (key, aligned, legacyKeys = [], meta = null) => {
 	try {
-		const keys = Object.keys(localStorage).filter(k => k.startsWith(timingPrefix) && k !== key);
-		while (keys.length >= MAX_SONG_YRC_CACHE) localStorage.removeItem(keys.shift());
 		const envelope = {
 			version: TIMING_CACHE_VERSION,
 			pluginVersion: PLUGIN_VERSION,
@@ -37,9 +232,33 @@ const saveTimings = (key, aligned, legacyKeys = [], meta = null) => {
 			if (Number(meta.totalLines) > 0) envelope.totalLines = Number(meta.totalLines);
 			if (meta.lineTexts && typeof meta.lineTexts === 'object') envelope.lineTexts = meta.lineTexts;
 		}
-		localStorage.setItem(key, JSON.stringify(envelope));
+		const serialized = JSON.stringify(envelope);
+		const useIdb = idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function');
+		if (useIdb) {
+			idbTimingMirror.set(key, serialized);
+			idbTimingPut(key, serialized);
+			try { localStorage.removeItem(key); } catch (_) {}
+			if (idbTimingMirror.size > MAX_PERSISTED_TIMING_CACHE) {
+				const ranked = [];
+				for (const [ek, raw] of idbTimingMirror.entries()) {
+					if (ek === key) continue;
+					let ts = 0;
+					try { ts = Number(JSON.parse(raw)?.updatedAt) || 0; } catch (_) {}
+					ranked.push([ek, ts]);
+				}
+				ranked.sort((a, b) => a[1] - b[1]);
+				while (idbTimingMirror.size > MAX_PERSISTED_TIMING_CACHE && ranked.length > 0) {
+					const [evictKey] = ranked.shift();
+					removeTimingKeyEverywhere(evictKey);
+				}
+			}
+		} else {
+			const keys = Object.keys(localStorage).filter(k => k.startsWith(timingPrefix) && k !== key);
+			while (keys.length >= MAX_SONG_YRC_CACHE) localStorage.removeItem(keys.shift());
+			localStorage.setItem(key, serialized);
+		}
 		for (const oldKey of legacyKeys) {
-			if (oldKey && oldKey !== key) localStorage.removeItem(oldKey);
+			if (oldKey && oldKey !== key) removeTimingKeyEverywhere(oldKey);
 		}
 	} catch (_) { /* A full storage quota should not stop live updates. */ }
 };
@@ -60,7 +279,7 @@ const parseTimingEntries = (raw) => {
 
 const loadTimings = (key) => {
 	try {
-		const parsed = parseTimingEntries(localStorage.getItem(key));
+		const parsed = parseTimingEntries(getTimingRaw(key));
 		if (!parsed || parsed.version !== TIMING_CACHE_VERSION) return new Map();
 		return new Map(parsed.entries);
 	} catch (_) {
@@ -95,19 +314,20 @@ const loadLegacyTimings = (songId, currentKey, jobsByIndex) => {
 		const currentSuffix = currentKey.slice(timingPrefix.length);
 		const prefixRe = new RegExp('^' + STORAGE_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + 'timing-v(\\d+)-' + String(songId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '-');
 		const candidates = [];
-		for (const k of Object.keys(localStorage)) {
+		const allEntries = getAllTimingEntries();
+		for (const [k, raw] of allEntries.entries()) {
 			if (k.startsWith(timingPrefix)) continue;
 			const m = k.match(prefixRe);
 			if (!m) continue;
 			const ver = Number(m[1]) || 0;
 			const suffix = k.slice((STORAGE_PREFIX + 'timing-v' + m[1] + '-').length);
-			candidates.push({ key: k, ver, exact: suffix === currentSuffix ? 1 : 0 });
+			candidates.push({ key: k, ver, exact: suffix === currentSuffix ? 1 : 0, raw });
 			keys.push(k);
 		}
 		candidates.sort((a, b) => (b.ver - a.ver) || (b.exact - a.exact));
 		for (const item of candidates) {
 			try {
-				const parsed = parseTimingEntries(localStorage.getItem(item.key));
+				const parsed = parseTimingEntries(item.raw);
 				if (parsed) mergeEntries(parsed.entries);
 			} catch (_) { /* ignore damaged legacy entry */ }
 		}
@@ -129,13 +349,14 @@ const loadCurrentVersionTimingsByTime = (songId, excludeKey, jobs) => {
 		&& row.every((s) => Number.isFinite(Number(s?.end_char)) && Number(s.end_char) <= job.text.length)
 	);
 	try {
+		const allEntries = getAllTimingEntries();
 		const keys = [];
-		for (const k of Object.keys(localStorage)) {
+		for (const k of allEntries.keys()) {
 			if (k !== excludeKey && k.startsWith(songPrefix)) keys.push(k);
 		}
 		for (const k of keys) {
 			try {
-				const parsed = parseTimingEntries(localStorage.getItem(k));
+				const parsed = parseTimingEntries(allEntries.get(k));
 				if (!parsed || parsed.version !== TIMING_CACHE_VERSION) continue;
 				for (const pair of parsed.entries) {
 					if (!Array.isArray(pair) || pair.length < 2) continue;
@@ -170,9 +391,8 @@ const getCacheStats = () => {
 	let totalLines = 0;
 	let totalBytes = 0;
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
-			const raw = localStorage.getItem(k) || '';
+		for (const [k, rawVal] of getAllTimingEntries().entries()) {
+			const raw = rawVal || '';
 			totalBytes += raw.length;
 			const parsed = parseTimingEntries(raw);
 			const entries = parsed?.entries || [];
@@ -207,9 +427,7 @@ const listCachedSongs = () => {
 	const songs = [];
 	const keyIdRe = new RegExp('^' + STORAGE_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + 'timing-v\\d+-([^-]+)-');
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
-			const raw = localStorage.getItem(k);
+		for (const [k, raw] of getAllTimingEntries().entries()) {
 			if (!raw) continue;
 			let parsed = null;
 			try { parsed = JSON.parse(raw); } catch (_) {}
@@ -244,12 +462,10 @@ const listCachedSongs = () => {
 const deleteCachedSong = (songKey) => {
 	const key = String(songKey ?? '');
 	if (!key || !key.startsWith(STORAGE_PREFIX + 'timing-')) return false;
-	try {
-		if (localStorage.getItem(key) === null) return false;
-		localStorage.removeItem(key);
-	} catch (_) {
-		return false;
-	}
+	const raw = getTimingRaw(key);
+	if (raw === null || raw === undefined) return false;
+	removeTimingKeyEverywhere(key);
+	songYrcCache.clear();
 	emitLyricAlignerEvent(LA_EVENTS.CACHE_CLEARED, {
 		scope: 'keys',
 		keys: [key],
@@ -261,11 +477,10 @@ const deleteCachedSong = (songKey) => {
 const clearLegacyCache = () => {
 	let removed = 0;
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
-			const parsed = parseTimingEntries(localStorage.getItem(k));
+		for (const [k, raw] of getAllTimingEntries().entries()) {
+			const parsed = parseTimingEntries(raw);
 			if (isLegacyTimingKey(k, parsed)) {
-				localStorage.removeItem(k);
+				removeTimingKeyEverywhere(k);
 				removed += 1;
 			}
 		}
@@ -287,25 +502,23 @@ const clearCacheByCategory = (category) => {
 
 	let removed = 0;
 	try {
-		for (const k of Object.keys(localStorage)) {
-			if (!k.startsWith(STORAGE_PREFIX + 'timing-')) continue;
+		for (const [k, raw] of getAllTimingEntries().entries()) {
 			if (cat === 'all') {
-				localStorage.removeItem(k);
+				removeTimingKeyEverywhere(k);
 				removed += 1;
 				continue;
 			}
-			const raw = localStorage.getItem(k);
 			let parsed = null;
 			try { parsed = JSON.parse(raw || ''); } catch (_) {}
 			const mode = (parsed && typeof parsed === 'object' && parsed.mode === 'local') ? 'local' : 'online';
 			if (mode === cat) {
-				localStorage.removeItem(k);
+				removeTimingKeyEverywhere(k);
 				removed += 1;
 			}
 		}
 	} catch (_) { /* ignore storage errors */ }
 
-	if (cat === 'all') {
+	if (cat === 'all' || cat === 'local') {
 		songYrcCache.clear();
 	}
 	if (removed > 0 || cat === 'all') {
@@ -331,4 +544,6 @@ module.exports = {
 	deleteCachedSong,
 	clearLegacyCache,
 	clearCacheByCategory,
+	clearAllTimingStorage,
+	waitForTimingCacheReady,
 };

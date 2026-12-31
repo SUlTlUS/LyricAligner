@@ -35,6 +35,8 @@ const {
 	deleteCachedSong,
 	clearLegacyCache,
 	clearCacheByCategory,
+	clearAllTimingStorage,
+	waitForTimingCacheReady,
 } = require('./cache');
 const {
 	amllTtmlCache,
@@ -140,6 +142,7 @@ window.rnpLyricAlignerBridge = {
 	listCachedSongs,
 	deleteCachedSong,
 	clearCacheByCategory,
+	waitForTimingCacheReady,
 	neri: {
 		resampleTo16kMono,
 		computeLogMelWindow,
@@ -162,9 +165,7 @@ window.rnpLyricAlignerBridge = {
 		songYrcCache.clear();
 		amllTtmlCache.clear();
 		externalPlatformCache.clear();
-		for (const key of Object.keys(localStorage)) {
-			if (key.startsWith(STORAGE_PREFIX + 'timing-')) localStorage.removeItem(key);
-		}
+		clearAllTimingStorage();
 		emitLyricAlignerEvent(LA_EVENTS.CACHE_CLEARED, {
 			scope: 'all',
 			shouldReloadLyrics: true,

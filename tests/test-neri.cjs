@@ -286,7 +286,9 @@ test('browser-loader initLocalOnnxEngine configures ORT WASM session and clearLo
 	});
 	const { neri } = window.rnpLyricAlignerBridge;
 	const pronBin = buildMinimalPronBin();
-	await neri.importLocalOnnxAsset('model', new Uint8Array([1, 2, 3, 4]).buffer);
+	const dummyModel = new Uint8Array(512 * 1024);
+	dummyModel[0] = 0x08;
+	await neri.importLocalOnnxAsset('model', dummyModel.buffer);
 	await neri.importLocalOnnxAsset('pron', pronBin.buffer.slice(pronBin.byteOffset, pronBin.byteOffset + pronBin.byteLength));
 	const ok = await neri.initLocalOnnxEngine();
 	assert.equal(ok, true);
@@ -396,7 +398,9 @@ test('browser-loader tries China mirrors before direct GitHub and skips 502/HTML
 	assert.equal(hfMirrors[0], 'https://hf-mirror.com/foo/bar/resolve/main/model.onnx');
 	assert.equal(hfMirrors[1], 'https://huggingface.co/foo/bar/resolve/main/model.onnx');
 
-	await neri.importLocalOnnxAsset('model', new Uint8Array([1, 2, 3, 4]).buffer);
+	const dummyModel = new Uint8Array(512 * 1024);
+	dummyModel[0] = 0x08;
+	await neri.importLocalOnnxAsset('model', dummyModel.buffer);
 	const ok = await neri.initLocalOnnxEngine({
 		fetchImpl: async (url) => {
 			attemptedUrls.push(String(url));
@@ -498,4 +502,182 @@ test('browser-loader downloads int8 by default and switches to fp32 independentl
 	assert.equal(window.rnpLyricAlignerBridge.getConfig().localOnnxVariant, 'fp32');
 	assert.equal(downloadedUrls.length, 3, 'should only download fp32 model and reuse cached pron dict');
 	assert.equal(downloadedUrls[2], 'https://cdn.jsdmirror.com/gh/SUlTlUS/LyricAligner@main/models/nla-t-v3-fp32.onnx');
+});
+
+test('browser-loader caches ort.min.js and ort-wasm-simd.wasm for offline reload', async () => {
+	const fetchedUrls = [];
+	const pronBin = buildMinimalPronBin();
+	const fakeOrtJs = Buffer.from(
+		'var ort = { env: { wasm: {} }, Tensor: class { constructor(t, d, dims) { this.type = t; this.data = d; this.dims = dims; } }, InferenceSession: { async create() { return { inputNames: ["mel"], outputNames: ["output"], async run() { return { output: { data: new Float32Array(1000 * 128) } }; } }; } } };' + ' '.repeat(900),
+		'utf8',
+	);
+	const fakeWasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'false';
+	const window = { setTimeout, clearTimeout };
+	const fakeURL = class FakeURL extends URL {
+		static createObjectURL() { return 'blob:fake-wasm'; }
+	};
+	vm.runInNewContext(MAIN_BUNDLE, {
+		window,
+		localStorage: storage,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		TextDecoder,
+		URL: fakeURL,
+		document: { dispatchEvent() {}, getElementById() { return null; } },
+		fetch: async () => { throw new Error('unexpected global fetch'); },
+	});
+	const { neri } = window.rnpLyricAlignerBridge;
+	const fetchImpl = async (url) => {
+		const u = String(url);
+		fetchedUrls.push(u);
+		if (u.endsWith('ort.min.js')) {
+			return { ok: true, status: 200, async arrayBuffer() { return fakeOrtJs.buffer.slice(fakeOrtJs.byteOffset, fakeOrtJs.byteOffset + fakeOrtJs.byteLength); } };
+		}
+		if (u.endsWith('ort-wasm-simd.wasm')) {
+			return { ok: true, status: 200, async arrayBuffer() { return fakeWasm.buffer.slice(fakeWasm.byteOffset, fakeWasm.byteOffset + fakeWasm.byteLength); } };
+		}
+		if (u.includes('nla-pron-v3.bin')) {
+			return { ok: true, status: 200, async arrayBuffer() { return pronBin.buffer.slice(pronBin.byteOffset, pronBin.byteOffset + pronBin.byteLength); } };
+		}
+		return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array([1, 2, 3, 4]).buffer; } };
+	};
+
+	const ok1 = await neri.initLocalOnnxEngine({ fetchImpl });
+	assert.equal(ok1, true);
+	assert.equal(fetchedUrls.length, 4, `expected 4 fetches (model, pron, ort.min.js, ort-wasm-simd.wasm), got ${fetchedUrls.length}`);
+	assert.equal(window.ort.env.wasm.wasmPaths['ort-wasm-simd.wasm'], 'blob:fake-wasm');
+	assert.equal(window.ort.env.wasm.wasmPaths['ort-wasm.wasm'], 'blob:fake-wasm');
+
+	// Simulate restart with cleared window.ort: must succeed completely offline (0 fetches)
+	window.ort = null;
+	fetchedUrls.length = 0;
+	const ok2 = await neri.initLocalOnnxEngine({ fetchImpl });
+	assert.equal(ok2, true);
+	assert.equal(fetchedUrls.length, 0, `expected 0 fetches on cached offline reload, got: ${fetchedUrls.join(', ')}`);
+	assert.equal(window.ort.env.wasm.wasmPaths['ort-wasm-simd.wasm'], 'blob:fake-wasm');
+});
+
+test('browser-loader rejects JSON error bodies and auto-clears corrupted cached model', async () => {
+	const attempted = [];
+	const pronBin = buildMinimalPronBin();
+	let createAttempt = 0;
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'false';
+	const window = {
+		setTimeout() {},
+		clearTimeout() {},
+		ort: {
+			env: { wasm: { numThreads: 1, simd: true, wasmPaths: '' } },
+			Tensor: class MockTensor {
+				constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; }
+			},
+			InferenceSession: {
+				async create() {
+					createAttempt += 1;
+					if (createAttempt === 1) {
+						throw new Error('Protobuf parsing failed');
+					}
+					return { inputNames: ['mel'], outputNames: ['output'], async run() { return { output: { data: new Float32Array(1000 * 128) } }; } };
+				},
+			},
+		},
+	};
+	vm.runInNewContext(MAIN_BUNDLE, {
+		window,
+		localStorage: storage,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		URL,
+		document: { dispatchEvent() {}, getElementById() { return null; } },
+		fetch: async () => { throw new Error('unexpected global fetch'); },
+	});
+	const { neri } = window.rnpLyricAlignerBridge;
+	await neri.importLocalOnnxAsset('pron', pronBin.buffer.slice(pronBin.byteOffset, pronBin.byteOffset + pronBin.byteLength));
+
+	// First download returns JSON error on first mirror, valid bytes on second mirror, then create() fails -> auto-clears cache
+	const ok1 = await neri.initLocalOnnxEngine({
+		fetchImpl: async (url) => {
+			attempted.push(String(url));
+			if (attempted.length === 1) {
+				const jsonErr = Buffer.from('{"error":"rate limit"}', 'utf8');
+				return { ok: true, status: 200, async arrayBuffer() { return jsonErr.buffer.slice(jsonErr.byteOffset, jsonErr.byteOffset + jsonErr.byteLength); } };
+			}
+			return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array([0x08, 0x09, 0x12, 0x00, 0x01]).buffer; } };
+		},
+	});
+	assert.equal(ok1, false);
+	assert.equal(attempted.length, 2, 'JSON error response must be rejected and fall through to next mirror');
+	assert.equal(neri.getLocalOnnxStatus().hasModel, false, 'corrupted model cache must be auto-cleared');
+	assert.ok(neri.getLocalOnnxStatus().message.includes('自动清理缓存'));
+
+	// Re-downloading clean model succeeds
+	const ok2 = await neri.initLocalOnnxEngine({
+		fetchImpl: async () => ({
+			ok: true,
+			status: 200,
+			async arrayBuffer() { return new Uint8Array([0x08, 0x09, 0x12, 0x00, 0x01]).buffer; },
+		}),
+	});
+	assert.equal(ok2, true);
+	assert.equal(neri.getLocalOnnxStatus().state, 'ready');
+});
+
+test('first playing song dynamically switches to on-device alignment once model becomes ready mid-song', async () => {
+	const h = createHarness({
+		'hubertfa-lyrics-local-onnx-enabled': 'true',
+	});
+	let ready = false;
+	let alignCalls = 0;
+	h.api.neri.defaultNeriEngine.isReady = () => ready;
+	h.api.neri.defaultNeriEngine.alignLinePcm = async ({ lineStartMs }) => {
+		alignCalls += 1;
+		return [
+			{ start_char: 0, end_char: 1, start_ms: lineStartMs, end_ms: lineStartMs + 300 },
+			{ start_char: 1, end_char: 2, start_ms: lineStartMs + 300, end_ms: lineStartMs + 1000 },
+		];
+	};
+
+	const updates = [];
+	const abort = new AbortController();
+	await h.api.alignLyrics({
+		songId: '777',
+		lines: [
+			{ time: 1000, duration: 1000, originalLyric: '你好' },
+			{ time: 5000, duration: 1000, originalLyric: '世界' },
+		],
+		signal: abort.signal,
+		onUpdate: (u) => updates.push(u),
+	});
+
+	// Model finishes loading AFTER alignLyrics has already started
+	ready = true;
+	h.callbacks.get('audioplayer.onPlayProgress')(777, 1.0);
+	h.callbacks.get('audioplayer.onAudioData')({ pts: 1000, data: new Int16Array(48 * 1000 * 2).buffer });
+	for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+	// Advance playback past the line window so anti-jump flushes the real alignment
+	h.callbacks.get('audioplayer.onPlayProgress')(777, 2.5);
+	abort.abort();
+
+	assert.equal(alignCalls, 1, 'first song must use alignLinePcm as soon as model becomes ready');
+	const realUpdate = updates.find((u) => !u.source?.predicted);
+	assert.ok(realUpdate, 'expected real alignment update after late model readiness');
+	assert.ok(realUpdate.yrc.lyric.includes('(1000,300,0)你(1300,700,0)好'));
 });

@@ -449,7 +449,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		}
 	}
 
-	const useLocalOnnx = localOnnxEnabled() && defaultNeriEngine.isReady();
+	const isLocalOnnxReady = () => localOnnxEnabled() && defaultNeriEngine.isReady();
 
 	if (online) {
 		jobs.sort((a, b) => a.start - b.start);
@@ -481,7 +481,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 						emitProgress(false);
 					}
 				};
-				if (!useLocalOnnx) {
+				if (!isLocalOnnxReady()) {
 					tryEnvelopeCalibrate();
 					return;
 				}
@@ -524,7 +524,8 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 				});
 				legacyKeys.length = 0;
 				showStatus('端侧在线对齐完成 ' + alignedByIndex.size + ' / ' + jobs.length + ' 行');
-				if (reusedCount > 0 || alignedByIndex.size === jobs.length) emitProgress(true);
+				newlyAlignedCount += 1;
+				emitProgress(reusedCount > 0 || alignedByIndex.size === jobs.length);
 				if (alignedByIndex.size === jobs.length) runtimeState.stopStream();
 			},
 		});
@@ -532,7 +533,32 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		return null;
 	}
 
-	if (useLocalOnnx && audioPath) {
+	if (isLocalOnnxReady() && audioPath) {
+		const localBaseName = String(audioPath).split(/[\\/]/).pop() || '本地歌曲';
+		const localCacheId = songIdStr || ('local-' + localBaseName);
+		const localKey = timingKey(localCacheId, audioPath + '::' + fingerprint + JSON.stringify(jobs.map((j) => j.length)) + enSylTag);
+		const localCache = loadTimings(localKey);
+		if (localCache.size > 0) {
+			for (const job of jobs) {
+				const row = localCache.get(job.idx);
+				if (Array.isArray(row) && row.length) {
+					alignedByIndex.set(job.idx, row);
+					applyChorusTemplate(job, row);
+				}
+			}
+			if (alignedByIndex.size > 0) {
+				const finalYrc = buildHubertFaYrc(lines, alignedByIndex);
+				if (finalYrc) {
+					setSongYrcCache(cacheKey, finalYrc);
+					const payload = { yrc: { lyric: finalYrc }, source: { name: 'LyricAligner(端侧)', externalAligner: true } };
+					if (finalYrc !== lastEmittedYrc) {
+						emitUpdate(payload);
+					}
+					showStatus('已从缓存载入 ' + alignedByIndex.size + ' 行');
+					return payload;
+				}
+			}
+		}
 		try {
 			let rawBytes = null;
 			if (typeof betterncm !== 'undefined' && typeof betterncm?.fs?.readFileBinary === 'function') {
@@ -566,6 +592,19 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 					newlyAlignedCount += 1;
 				}
 				if (alignedByIndex.size > 0) {
+					const lineTexts = {};
+					for (const [lIdx, lJob] of jobsByIndex.entries()) {
+						if (alignedByIndex.has(lIdx)) lineTexts[lIdx] = lJob.text;
+					}
+					saveTimings(localKey, alignedByIndex, [], {
+						songId: String(songId || localCacheId),
+						songName: songName || localBaseName,
+						artist,
+						mode: 'local',
+						lang: songLang,
+						totalLines: jobs.length,
+						lineTexts,
+					});
 					const finalYrc = buildHubertFaYrc(lines, alignedByIndex);
 					if (finalYrc) {
 						setSongYrcCache(cacheKey, finalYrc);
