@@ -274,19 +274,29 @@ const mergeExternalWordPayloadIntoApiResponse = (data, payload, { allowOverrideO
 		return { data, modified: false };
 	}
 	const isPlainCloud = typeof data.lrc === 'string';
-	const hasLrc = Boolean((isPlainCloud ? data.lrc : data?.lrc?.lyric)?.trim());
-	const hasTlyric = Boolean((typeof data.tlyric === 'string' ? data.tlyric : data?.tlyric?.lyric)?.trim()
-		|| data?.ytlrc?.lyric?.trim() || data?.ttlrc?.lyric?.trim());
-	const hasRoma = Boolean((typeof data.romalrc === 'string' ? data.romalrc : data?.romalrc?.lyric)?.trim()
-		|| data?.yromalrc?.lyric?.trim());
 	const patched = {
 		...data,
 		yrc: isPlainCloud ? payload.yrc.lyric : { version: 1, lyric: payload.yrc.lyric },
-		...(!hasLrc && payload.lrc?.lyric ? { lrc: isPlainCloud ? payload.lrc.lyric : payload.lrc } : {}),
-		...(!hasTlyric && payload.tlyric?.lyric ? { tlyric: isPlainCloud ? payload.tlyric.lyric : payload.tlyric } : {}),
-		...(!hasRoma && payload.romalrc?.lyric ? { romalrc: isPlainCloud ? payload.romalrc.lyric : payload.romalrc } : {}),
+		...(payload.lrc?.lyric ? { lrc: isPlainCloud ? payload.lrc.lyric : payload.lrc } : {}),
+		tlyric: payload.tlyric?.lyric
+			? (isPlainCloud ? payload.tlyric.lyric : payload.tlyric)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
+		romalrc: payload.romalrc?.lyric
+			? (isPlainCloud ? payload.romalrc.lyric : payload.romalrc)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
 		source: payload.source || { name: 'External', externalAligner: true },
 	};
+	if (payload.tlyric?.lyric) {
+		patched.ytlrc = isPlainCloud ? payload.tlyric.lyric : payload.tlyric;
+	} else {
+		delete patched.ytlrc;
+	}
+	delete patched.ttlrc;
+	if (payload.romalrc?.lyric) {
+		patched.yromalrc = isPlainCloud ? payload.romalrc.lyric : payload.romalrc;
+	} else {
+		delete patched.yromalrc;
+	}
 	return { data: patched, modified: true };
 };
 
@@ -299,22 +309,30 @@ const mergeAmllIntoApiResponse = (data, amllPayload, { allowOverrideOfficial = f
 		return { data, modified: false };
 	}
 	const isPlainCloud = typeof data.lrc === 'string';
-	const hasLrc = Boolean((isPlainCloud ? data.lrc : data?.lrc?.lyric)?.trim());
-	const hasTlyric = Boolean((typeof data.tlyric === 'string' ? data.tlyric : data?.tlyric?.lyric)?.trim()
-		|| data?.ytlrc?.lyric?.trim() || data?.ttlrc?.lyric?.trim());
-	const hasRoma = Boolean((typeof data.romalrc === 'string' ? data.romalrc : data?.romalrc?.lyric)?.trim()
-		|| data?.yromalrc?.lyric?.trim());
-	const useAmllTlyric = Boolean(amllPayload.tlyric?.lyric) && !hasTlyric;
-	const useAmllRoma = Boolean(amllPayload.romalrc?.lyric) && !hasRoma;
 	const patched = {
 		...data,
 		yrc: isPlainCloud ? amllPayload.yrc.lyric : { version: 1, lyric: amllPayload.yrc.lyric },
-		...(!hasLrc && amllPayload.lrc?.lyric ? { lrc: isPlainCloud ? amllPayload.lrc.lyric : amllPayload.lrc } : {}),
-		...(useAmllTlyric ? { tlyric: isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric } : {}),
-		...(useAmllRoma ? { romalrc: isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc } : {}),
+		...(amllPayload.lrc?.lyric ? { lrc: isPlainCloud ? amllPayload.lrc.lyric : amllPayload.lrc } : {}),
+		tlyric: amllPayload.tlyric?.lyric
+			? (isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
+		romalrc: amllPayload.romalrc?.lyric
+			? (isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
 		...(amllPayload.amllRaw ? { amllRaw: amllPayload.amllRaw } : {}),
 		source: { name: 'AMLL TTML DB' },
 	};
+	if (amllPayload.tlyric?.lyric) {
+		patched.ytlrc = isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric;
+	} else {
+		delete patched.ytlrc;
+	}
+	delete patched.ttlrc;
+	if (amllPayload.romalrc?.lyric) {
+		patched.yromalrc = isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc;
+	} else {
+		delete patched.yromalrc;
+	}
 	return { data: patched, modified: true };
 };
 

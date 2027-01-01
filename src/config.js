@@ -117,7 +117,7 @@ const setSongYrcCache = (key, yrc) => {
 	}
 };
 
-const PLUGIN_VERSION = '1.0.1';
+const PLUGIN_VERSION = '1.0.2';
 const API_VERSION = 1;
 const TIMING_CACHE_VERSION = 'v5';
 const timingPrefix = STORAGE_PREFIX + 'timing-' + TIMING_CACHE_VERSION + '-';

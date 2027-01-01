@@ -381,13 +381,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		if (winner?.sourceKey === 'amll' && winner.payload?.yrc?.lyric) {
 			runtimeState.stopStream();
 			notifyExternalWordLyrics(songIdStr, 'AMLL TTML DB');
-			const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-			const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 			const emitPayload = {
 				yrc: winner.payload.yrc,
 				...(winner.payload.lrc?.lyric ? { lrc: winner.payload.lrc } : {}),
-				...(!hasExistingT && winner.payload.tlyric?.lyric ? { tlyric: winner.payload.tlyric } : {}),
-				...(!hasExistingR && winner.payload.romalrc?.lyric ? { romalrc: winner.payload.romalrc } : {}),
+				tlyric: winner.payload.tlyric?.lyric ? winner.payload.tlyric : { version: 1, lyric: '' },
+				romalrc: winner.payload.romalrc?.lyric ? winner.payload.romalrc : { version: 1, lyric: '' },
 				...(winner.payload.amllRaw ? { amllRaw: winner.payload.amllRaw } : {}),
 				source: winner.payload.source || { name: 'AMLL TTML DB' },
 			};
@@ -399,13 +397,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 			runtimeState.stopStream();
 			const srcName = winner.payload.source?.name || winner.sourceKey;
 			if (songIdStr) notifyExternalWordLyrics(songIdStr, srcName);
-			const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-			const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 			const emitPayload = {
 				yrc: winner.payload.yrc,
 				...(winner.payload.lrc?.lyric ? { lrc: winner.payload.lrc } : {}),
-				...(!hasExistingT && winner.payload.tlyric?.lyric ? { tlyric: winner.payload.tlyric } : {}),
-				...(!hasExistingR && winner.payload.romalrc?.lyric ? { romalrc: winner.payload.romalrc } : {}),
+				tlyric: winner.payload.tlyric?.lyric ? winner.payload.tlyric : { version: 1, lyric: '' },
+				romalrc: winner.payload.romalrc?.lyric ? winner.payload.romalrc : { version: 1, lyric: '' },
 				source: winner.payload.source,
 			};
 			showStatus(`自动选择最佳歌词：${srcName}`);
@@ -458,13 +454,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 					if (amllPayload?.yrc?.lyric) {
 						runtimeState.stopStream();
 						notifyExternalWordLyrics(songIdStr, 'AMLL TTML DB');
-						const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-						const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 						const emitPayload = {
 							yrc: amllPayload.yrc,
 							...(amllPayload.lrc?.lyric ? { lrc: amllPayload.lrc } : {}),
-							...(!hasExistingT && amllPayload.tlyric?.lyric ? { tlyric: amllPayload.tlyric } : {}),
-							...(!hasExistingR && amllPayload.romalrc?.lyric ? { romalrc: amllPayload.romalrc } : {}),
+							tlyric: amllPayload.tlyric?.lyric ? amllPayload.tlyric : { version: 1, lyric: '' },
+							romalrc: amllPayload.romalrc?.lyric ? amllPayload.romalrc : { version: 1, lyric: '' },
 							...(amllPayload.amllRaw ? { amllRaw: amllPayload.amllRaw } : {}),
 							source: amllPayload.source || { name: 'AMLL TTML DB' },
 						};
@@ -483,13 +477,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 					if (extPayload?.yrc?.lyric) {
 						runtimeState.stopStream();
 						if (songIdStr) notifyExternalWordLyrics(songIdStr, extPayload.source?.name || src);
-						const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-						const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 						const emitPayload = {
 							yrc: extPayload.yrc,
 							...(extPayload.lrc?.lyric ? { lrc: extPayload.lrc } : {}),
-							...(!hasExistingT && extPayload.tlyric?.lyric ? { tlyric: extPayload.tlyric } : {}),
-							...(!hasExistingR && extPayload.romalrc?.lyric ? { romalrc: extPayload.romalrc } : {}),
+							tlyric: extPayload.tlyric?.lyric ? extPayload.tlyric : { version: 1, lyric: '' },
+							romalrc: extPayload.romalrc?.lyric ? extPayload.romalrc : { version: 1, lyric: '' },
 							source: extPayload.source,
 						};
 						showStatus(`已命中 ${extPayload.source?.name || src} 逐字歌词`);
@@ -506,7 +498,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 	}
 	const prevAudioPath = getUnencryptedLocalPath();
 	const prevPlaying = getStore()?.getState?.()?.playing;
-	const willStayOnline = !prevAudioPath && prevPlaying && prevPlaying.trackFileType !== 'local'
+	const willStayOnline = !prevAudioPath && prevPlaying
 		&& /^[1-9]\d*$/.test(String(songId)) && onlineEnabled() && isEnabled();
 	runtimeState.stopStream(willStayOnline);
 	showStatus('等待可用音源');
@@ -516,8 +508,17 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 	}
 	const audioPath = getUnencryptedLocalPath();
 	const playing = getStore()?.getState?.()?.playing;
-	const playingId = playing?.resourceTrackId || playing?.originFromTrack?.lrcid || playing?.originFromTrack?.track?.tid || playing?.curTrack?.id;
-	const online = !audioPath && playing && (!playingId || String(playingId) === String(songId)) && playing.trackFileType !== 'local'
+	const playingIds = [
+		playing?.resourceTrackId,
+		playing?.onlineResourceId,
+		playing?.curPlaying?.track?.id,
+		playing?.curPlaying?.id,
+		playing?.originFromTrack?.lrcid,
+		playing?.originFromTrack?.track?.tid,
+		playing?.curTrack?.id,
+	].map((v) => String(v ?? '').trim()).filter(Boolean);
+	const playingIdMatches = playingIds.length === 0 || playingIds.includes(String(songId ?? '').trim());
+	const online = !audioPath && playing && playingIdMatches
 		&& /^[1-9]\d*$/.test(String(songId)) && onlineEnabled();
 	if (!online && !AUDIO_EXT_PATTERN.test(audioPath)) return null;
 	if (!Array.isArray(lines) || lines.length === 0) return null;
@@ -1288,19 +1289,29 @@ const mergeExternalWordPayloadIntoApiResponse = (data, payload, { allowOverrideO
 		return { data, modified: false };
 	}
 	const isPlainCloud = typeof data.lrc === 'string';
-	const hasLrc = Boolean((isPlainCloud ? data.lrc : data?.lrc?.lyric)?.trim());
-	const hasTlyric = Boolean((typeof data.tlyric === 'string' ? data.tlyric : data?.tlyric?.lyric)?.trim()
-		|| data?.ytlrc?.lyric?.trim() || data?.ttlrc?.lyric?.trim());
-	const hasRoma = Boolean((typeof data.romalrc === 'string' ? data.romalrc : data?.romalrc?.lyric)?.trim()
-		|| data?.yromalrc?.lyric?.trim());
 	const patched = {
 		...data,
 		yrc: isPlainCloud ? payload.yrc.lyric : { version: 1, lyric: payload.yrc.lyric },
-		...(!hasLrc && payload.lrc?.lyric ? { lrc: isPlainCloud ? payload.lrc.lyric : payload.lrc } : {}),
-		...(!hasTlyric && payload.tlyric?.lyric ? { tlyric: isPlainCloud ? payload.tlyric.lyric : payload.tlyric } : {}),
-		...(!hasRoma && payload.romalrc?.lyric ? { romalrc: isPlainCloud ? payload.romalrc.lyric : payload.romalrc } : {}),
+		...(payload.lrc?.lyric ? { lrc: isPlainCloud ? payload.lrc.lyric : payload.lrc } : {}),
+		tlyric: payload.tlyric?.lyric
+			? (isPlainCloud ? payload.tlyric.lyric : payload.tlyric)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
+		romalrc: payload.romalrc?.lyric
+			? (isPlainCloud ? payload.romalrc.lyric : payload.romalrc)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
 		source: payload.source || { name: 'External', externalAligner: true },
 	};
+	if (payload.tlyric?.lyric) {
+		patched.ytlrc = isPlainCloud ? payload.tlyric.lyric : payload.tlyric;
+	} else {
+		delete patched.ytlrc;
+	}
+	delete patched.ttlrc;
+	if (payload.romalrc?.lyric) {
+		patched.yromalrc = isPlainCloud ? payload.romalrc.lyric : payload.romalrc;
+	} else {
+		delete patched.yromalrc;
+	}
 	return { data: patched, modified: true };
 };
 
@@ -1313,22 +1324,30 @@ const mergeAmllIntoApiResponse = (data, amllPayload, { allowOverrideOfficial = f
 		return { data, modified: false };
 	}
 	const isPlainCloud = typeof data.lrc === 'string';
-	const hasLrc = Boolean((isPlainCloud ? data.lrc : data?.lrc?.lyric)?.trim());
-	const hasTlyric = Boolean((typeof data.tlyric === 'string' ? data.tlyric : data?.tlyric?.lyric)?.trim()
-		|| data?.ytlrc?.lyric?.trim() || data?.ttlrc?.lyric?.trim());
-	const hasRoma = Boolean((typeof data.romalrc === 'string' ? data.romalrc : data?.romalrc?.lyric)?.trim()
-		|| data?.yromalrc?.lyric?.trim());
-	const useAmllTlyric = Boolean(amllPayload.tlyric?.lyric) && !hasTlyric;
-	const useAmllRoma = Boolean(amllPayload.romalrc?.lyric) && !hasRoma;
 	const patched = {
 		...data,
 		yrc: isPlainCloud ? amllPayload.yrc.lyric : { version: 1, lyric: amllPayload.yrc.lyric },
-		...(!hasLrc && amllPayload.lrc?.lyric ? { lrc: isPlainCloud ? amllPayload.lrc.lyric : amllPayload.lrc } : {}),
-		...(useAmllTlyric ? { tlyric: isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric } : {}),
-		...(useAmllRoma ? { romalrc: isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc } : {}),
+		...(amllPayload.lrc?.lyric ? { lrc: isPlainCloud ? amllPayload.lrc.lyric : amllPayload.lrc } : {}),
+		tlyric: amllPayload.tlyric?.lyric
+			? (isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
+		romalrc: amllPayload.romalrc?.lyric
+			? (isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc)
+			: (isPlainCloud ? '' : { version: 1, lyric: '' }),
 		...(amllPayload.amllRaw ? { amllRaw: amllPayload.amllRaw } : {}),
 		source: { name: 'AMLL TTML DB' },
 	};
+	if (amllPayload.tlyric?.lyric) {
+		patched.ytlrc = isPlainCloud ? amllPayload.tlyric.lyric : amllPayload.tlyric;
+	} else {
+		delete patched.ytlrc;
+	}
+	delete patched.ttlrc;
+	if (amllPayload.romalrc?.lyric) {
+		patched.yromalrc = isPlainCloud ? amllPayload.romalrc.lyric : amllPayload.romalrc;
+	} else {
+		delete patched.yromalrc;
+	}
 	return { data: patched, modified: true };
 };
 
@@ -2342,7 +2361,7 @@ const setSongYrcCache = (key, yrc) => {
 	}
 };
 
-const PLUGIN_VERSION = '1.0.1';
+const PLUGIN_VERSION = '1.0.2';
 const API_VERSION = 1;
 const TIMING_CACHE_VERSION = 'v5';
 const timingPrefix = STORAGE_PREFIX + 'timing-' + TIMING_CACHE_VERSION + '-';
@@ -2808,7 +2827,7 @@ const buildHubertFaYrc = (lines, alignedByIndex) => {
 			const spans = buildAlignedLineSpans(line.originalLyric, aligned);
 			if (spans && spans.length > 0) {
 				const firstStart = spans[0].time;
-				const lineStart = (firstStart >= lineTime && firstStart - lineTime <= 250) ? lineTime : firstStart;
+				const lineStart = Math.min(lineTime, firstStart);
 				const lastSpan = spans[spans.length - 1];
 				const lineDuration = Math.max(1, (lastSpan.time + lastSpan.duration) - lineStart);
 				const encoded = spans
@@ -7362,39 +7381,59 @@ const getTrackMetaForFallback = (songId, rawLyrics) => {
 		|| playing?.originFromTrack?.track
 		|| playing?.originFromTrack
 		|| null;
-	const playingId = playing?.resourceTrackId
-		|| playing?.onlineResourceId
-		|| playing?.curPlaying?.track?.id
-		|| playing?.curPlaying?.id
-		|| playing?.originFromTrack?.lrcid
-		|| playing?.originFromTrack?.track?.tid
-		|| track?.id;
-	const idMatches = !songId || !playingId || String(playingId) === String(songId);
+	const localTrack = playing?.curPlaying?.localTrack || null;
+	const candidateIds = [
+		playing?.resourceTrackId,
+		playing?.onlineResourceId,
+		playing?.curPlaying?.track?.id,
+		playing?.curPlaying?.id,
+		playing?.curPlaying?.localTrack?.id,
+		playing?.originFromTrack?.lrcid,
+		playing?.originFromTrack?.track?.tid,
+		playing?.originFromTrack?.track?.id,
+		playing?.curTrack?.id,
+		track?.id,
+	].map((v) => String(v ?? '').trim()).filter(Boolean);
+	const songIdStr = String(songId ?? '').trim();
+	const idMatches = !songIdStr || candidateIds.length === 0 || candidateIds.includes(songIdStr);
 
-	const title = String(
-		(idMatches ? (track?.name || track?.title || playing?.resourceName || playing?.title) : '')
+	const rawTitle = String(
+		(idMatches ? (track?.name || track?.title || localTrack?.title || localTrack?.name || playing?.resourceName || playing?.title) : '')
 		|| rawLyrics?.songName
 		|| rawLyrics?.title
 		|| ''
 	).trim();
+	const title = rawTitle.replace(/\.(mp3|flac|wav|m4a|ogg|aac|opus|wma|ncm)$/i, '').trim();
+
+	const extractArtistsFrom = (obj) => {
+		if (!obj) return [];
+		if (Array.isArray(obj.artists)) {
+			return obj.artists.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
+		}
+		if (Array.isArray(obj.ar)) {
+			return obj.ar.map((a) => a?.name || '').filter(Boolean);
+		}
+		if (Array.isArray(obj.singers)) {
+			return obj.singers.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
+		}
+		if (typeof obj.artist === 'string' && obj.artist.trim()) {
+			return obj.artist.split(/[\/、,，]+/).map((s) => s.trim()).filter(Boolean);
+		}
+		return [];
+	};
 
 	let artists = [];
-	if (idMatches && track) {
-		if (Array.isArray(track.artists)) {
-			artists = track.artists.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
-		} else if (Array.isArray(track.ar)) {
-			artists = track.ar.map((a) => a?.name || '').filter(Boolean);
-		} else if (Array.isArray(track.singers)) {
-			artists = track.singers.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
-		} else if (typeof track.artist === 'string' && track.artist.trim()) {
-			artists = [track.artist.trim()];
+	if (idMatches) {
+		artists = extractArtistsFrom(track);
+		if (!artists.length && localTrack && localTrack !== track) {
+			artists = extractArtistsFrom(localTrack);
 		}
 	}
 	if (!artists.length && Array.isArray(rawLyrics?.artists)) {
 		artists = rawLyrics.artists.map((a) => String(a || '').trim()).filter(Boolean);
 	}
 	const msCandidate = idMatches
-		? (track?.duration || track?.dt || playing?.resourceDuration || 0)
+		? (track?.duration || track?.dt || localTrack?.duration || localTrack?.dt || playing?.resourceDuration || 0)
 		: 0;
 	const fallbackDur = Number(msCandidate) > 0
 		? Number(msCandidate)
@@ -7496,6 +7535,7 @@ const parseKrcToYrcPayload = (krcText) => {
 	const yrcLines = [];
 	const lrcLines = [];
 	const lineStarts = [];
+	const langHeaders = [];
 	let tlyric = null;
 	let romalrc = null;
 
@@ -7504,26 +7544,7 @@ const parseKrcToYrcPayload = (krcText) => {
 		if (!line) continue;
 		const langMatch = line.match(/^\[language:([^\]]+)\]$/i);
 		if (langMatch) {
-			try {
-				const jsonStr = decodeUtf8Bytes(decodeBase64Bytes(langMatch[1].trim()));
-				const langObj = JSON.parse(jsonStr);
-				const items = Array.isArray(langObj?.content) ? langObj.content : [];
-				for (const item of items) {
-					const rows = Array.isArray(item?.lyricContent) ? item.lyricContent : [];
-					if (!rows.length) continue;
-					const built = [];
-					for (let i = 0; i < rows.length; i++) {
-						const cells = Array.isArray(rows[i]) ? rows[i] : [rows[i]];
-						const txt = cells.map((c) => String(c ?? '')).join('').trim();
-						if (!txt || i >= lineStarts.length) continue;
-						built.push(`${formatLrcTimestamp(lineStarts[i])}${txt}`);
-					}
-					if (built.length > 0) {
-						if (Number(item?.type) === 1 && !tlyric) tlyric = { version: 1, lyric: built.join('\n') };
-						else if (Number(item?.type) === 0 && !romalrc) romalrc = { version: 1, lyric: built.join('\n') };
-					}
-				}
-			} catch (_) {}
+			langHeaders.push(langMatch[1].trim());
 			continue;
 		}
 		const headMatch = line.match(/^\[(\d+),(\d+)\](.*)$/);
@@ -7555,6 +7576,33 @@ const parseKrcToYrcPayload = (krcText) => {
 	}
 
 	if (yrcLines.length === 0) return null;
+
+	// Parse [language:...] after lineStarts is complete (real KRC puts it in the header before lyrics).
+	for (const b64 of langHeaders) {
+		try {
+			const jsonStr = decodeUtf8Bytes(decodeBase64Bytes(b64));
+			const langObj = JSON.parse(jsonStr);
+			const items = Array.isArray(langObj?.content) ? langObj.content : [];
+			for (const item of items) {
+				const rows = Array.isArray(item?.lyricContent) ? item.lyricContent : [];
+				if (!rows.length) continue;
+				const itemType = Number(item?.type);
+				const built = [];
+				for (let i = 0; i < rows.length; i++) {
+					const cells = Array.isArray(rows[i]) ? rows[i] : [rows[i]];
+					const joined = cells.map((c) => String(c ?? '')).join('');
+					const txt = itemType === 0 ? joined.replace(/\s+/g, ' ').trim() : joined.trim();
+					if (!txt || i >= lineStarts.length) continue;
+					built.push(`${formatLrcTimestamp(lineStarts[i])}${txt}`);
+				}
+				if (built.length > 0) {
+					if (itemType === 1 && !tlyric) tlyric = { version: 1, lyric: built.join('\n') };
+					else if (itemType === 0 && !romalrc) romalrc = { version: 1, lyric: built.join('\n') };
+				}
+			}
+		} catch (_) {}
+	}
+
 	return {
 		yrc: { version: 1, lyric: yrcLines.join('\n') },
 		...(lrcLines.length > 0 ? { lrc: { version: 1, lyric: lrcLines.join('\n') } } : {}),
@@ -7826,6 +7874,37 @@ const unescapeXmlEntities = (s) => String(s ?? '')
 	.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
 	.replace(/&([a-zA-Z]+);/g, (m, k) => XML_ENTITY_MAP[k] ?? m);
 
+const normalizeQqAuxLyricToLrc = (raw, { isRoma = false } = {}) => {
+	let text = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+	if (!text) return '';
+	const xmlMatch = text.match(/LyricContent="([\s\S]*?)"/);
+	text = unescapeXmlEntities(xmlMatch ? xmlMatch[1] : text);
+	const out = [];
+	for (const rawLine of text.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		const qrcHead = line.match(/^\[(\d+),(\d+)\](.*)$/);
+		if (qrcHead) {
+			const lineStart = Number(qrcHead[1]);
+			if (!Number.isFinite(lineStart)) continue;
+			const plain = String(qrcHead[3] || '')
+				.replace(/\(\d+,\d+\)/g, '')
+				.replace(/\s+/g, ' ')
+				.trim();
+			if (!plain || plain === '//') continue;
+			out.push(`${formatLrcTimestamp(lineStart)}${plain}`);
+			continue;
+		}
+		const lrcHead = line.match(/^(\[\d{1,3}:\d{2}(?:\.\d{1,3})?\])(.*)$/);
+		if (lrcHead) {
+			const plain = isRoma ? lrcHead[2].replace(/\s+/g, ' ').trim() : lrcHead[2].trim();
+			if (!plain || plain === '//') continue;
+			out.push(`${lrcHead[1]}${plain}`);
+		}
+	}
+	return out.join('\n');
+};
+
 const parseQrcToYrcPayload = (qrcRaw, { transText = '', romaText = '' } = {}) => {
 	let text = String(qrcRaw ?? '').replace(/^\uFEFF/, '');
 	if (!text.trim()) return null;
@@ -7863,8 +7942,8 @@ const parseQrcToYrcPayload = (qrcRaw, { transText = '', romaText = '' } = {}) =>
 		}
 	}
 	if (yrcLines.length === 0) return null;
-	const cleanTrans = String(transText ?? '').trim();
-	const cleanRoma = String(romaText ?? '').trim();
+	const cleanTrans = normalizeQqAuxLyricToLrc(transText, { isRoma: false });
+	const cleanRoma = normalizeQqAuxLyricToLrc(romaText, { isRoma: true });
 	return {
 		yrc: { version: 1, lyric: yrcLines.join('\n') },
 		...(lrcLines.length > 0 ? { lrc: { version: 1, lyric: lrcLines.join('\n') } } : {}),

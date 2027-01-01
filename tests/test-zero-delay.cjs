@@ -1243,8 +1243,17 @@ test('pure-JS Kugou KRC and QQ QRC decrypt, parse, score, and skip local aligner
 	assert.equal(parsedKrc.tlyric.lyric, '[00:01.000]翻译一\n[00:03.500]翻译二');
 	assert.equal(parsedKrc.romalrc.lyric, '[00:01.000]ni hao\n[00:03.500]shi jie');
 
-	// Verify incomplete ordering fails gracefully
-	assert.equal(api.parseKrcToYrcPayload(sampleKrc).tlyric, undefined);
+	// Both header-order (real Kugou KRC) and trailing-order [language:...] must parse cleanly
+	const headerParsedKrc = api.parseKrcToYrcPayload(sampleKrc);
+	assert.equal(headerParsedKrc.tlyric.lyric, '[00:01.000]翻译一\n[00:03.500]翻译二');
+	assert.equal(headerParsedKrc.romalrc.lyric, '[00:01.000]ni hao\n[00:03.500]shi jie');
+
+	// Verify extra spaces inside Kugou romaji cells are collapsed
+	const spacedLang = Buffer.from(JSON.stringify({
+		content: [{ type: 0, lyricContent: [['tsu ji ', 'shi o ', 'n  ']] }],
+	}), 'utf8').toString('base64');
+	const spacedParsed = api.parseKrcToYrcPayload(`[language:${spacedLang}]\n[1000,1000]<0,1000,0>辻詩音`);
+	assert.equal(spacedParsed.romalrc.lyric, '[00:01.000]tsu ji shi o n');
 
 	// 2. QQ QRC 3DES round-trip + XML unescape + parse
 	const sampleQrcXml = '<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[1000,2000]你(1000,500)好(1500,1500)&#10;[3500,2500]A&amp;B(3500,1000)！(4500,1500)"/></LyricInfo></QrcInfos>';
@@ -1271,15 +1280,22 @@ test('pure-JS Kugou KRC and QQ QRC decrypt, parse, score, and skip local aligner
 		> api.scoreExternalTrackCandidate({ title: '夜曲', artists: ['周杰伦'], durationMs: 226000 }, { title: '夜曲 (Live)', artist: '周杰伦', durationMs: 226000 }),
 	);
 
-	// 4. alignLyrics hits Kugou KRC first and skips local aligner / phoneme prediction
+	// 4. alignLyrics hits Kugou KRC first, skips local aligner, and uses Kugou's own tlyric/romalrc (never mixes NetEase's)
 	mockMode = 'kugou';
 	const updatesKg = [];
 	const resKg = await api.alignLyrics({
 		songId: '123456',
 		lines: [{ time: 1000, duration: 2000, originalLyric: '你好' }],
+		rawLyrics: {
+			lrc: { lyric: '[00:01.000]你好' },
+			tlyric: { lyric: '[00:01.000]网易云旧翻译' },
+			romalrc: { lyric: '[00:01.000]netease old roma' },
+		},
 		onUpdate: (u) => updatesKg.push(u),
 	});
 	assert.equal(resKg.source.name, '酷狗 KRC');
+	assert.equal(resKg.tlyric.lyric, '[00:01.000]翻译一\n[00:03.500]翻译二');
+	assert.equal(resKg.romalrc.lyric, '[00:01.000]ni hao\n[00:03.500]shi jie');
 	assert.equal(updatesKg.length, 1);
 	assert.equal(alignerServerCalls, 0, 'must skip local server when Kugou KRC hits');
 
@@ -2564,4 +2580,197 @@ test('XHR lyric API interception uses AMLL cache without throwing ReferenceError
 	const out = JSON.parse(xhr.responseText);
 	assert.ok(out.yrc && out.yrc.lyric, 'XHR lyric response must have YRC injected');
 	assert.equal(out.source?.name, 'AMLL TTML DB', 'XHR path must resolve cached AMLL lyrics without throwing ReferenceError');
+});
+
+test('QQ QRC unwraps XML romalrc and cleans tlyric metadata/placeholders', () => {
+	const h = createHarness();
+	const qrcMain = '<?xml version="1.0" encoding="utf-8"?><QrcInfos><LyricInfo><Lyric_1 LyricType="1" LyricContent="[ti:王冠]&#10;[1000,2000]你(1000,500)好(1500,500)"/></LyricInfo></QrcInfos>';
+	const qrcRoma = '<?xml version="1.0" encoding="utf-8"?><QrcInfos><QrcHeadInfo SaveTime="254" Version="100"/><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[ti:王冠]&#10;[1000,2000]ni(1000,500)  hao(1500,500)"/></LyricInfo></QrcInfos>';
+	const qrcTrans = '[ti:王冠]\n[kana:1 2]\n[00:01.000]Don&apos;t go\n[00:03.00]//';
+	const parsed = h.api.parseQrcToYrcPayload(qrcMain, { transText: qrcTrans, romaText: qrcRoma });
+	assert.ok(parsed);
+	assert.equal(parsed.romalrc.lyric, '[00:01.000]ni hao');
+	assert.equal(parsed.tlyric.lyric, "[00:01.000]Don't go");
+});
+
+test('AMLL API interception replaces NetEase tlyric/romalrc and clears stale ytlrc/ttlrc/yromalrc', async () => {
+	const ttml = '<tt><body><div><p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:02.000">你</span><span begin="00:02.000" end="00:03.000">好</span><span ttm:role="x-translation" xml:lang="zh-Hans">AMLL翻译</span></p></div></body></tt>';
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-intercept-api'] = 'true';
+	storage['hubertfa-lyrics-amll-enabled'] = 'true';
+	storage['hubertfa-lyrics-auto-best-lyrics'] = 'false';
+	const origFetch = async (url) => {
+		if (String(url).includes('.ttml')) {
+			return new Response(ttml, { status: 200 });
+		}
+		return new Response(JSON.stringify({
+			lrc: { lyric: '[00:01.000]你好' },
+			tlyric: { lyric: '[00:01.000]网易云旧翻译' },
+			ytlrc: { lyric: '[1000,2000](1000,1000,0)旧' },
+			ttlrc: { lyric: '[1000,2000](1000,1000,0)旧' },
+			romalrc: { lyric: '[00:01.000]netease old roma' },
+			yromalrc: { lyric: '[1000,2000](1000,1000,0)old' },
+		}), { status: 200, headers: { 'content-type': 'application/json' } });
+	};
+	const windowObj = { fetch: origFetch, setTimeout() { return 0; }, clearTimeout() {} };
+	const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: 555 } }), subscribe() {} };
+	const channel = { call() {}, registerCall: Object.assign(() => {}, { __rnpMultiplexer: { addListener() {}, removeListener() {} } }) };
+	vm.runInNewContext(MAIN_BUNDLE, {
+		window: windowObj,
+		channel,
+		localStorage: storage,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		Response,
+		Headers,
+		performance: { now: () => 0 },
+		document: {
+			dispatchEvent() {},
+			getElementById: () => ({
+				_reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } },
+			}),
+		},
+		betterncm: { fs: { readFileText: () => '' } },
+		fetch: origFetch,
+	});
+	const res = await (await windowObj.fetch('https://music.163.com/api/song/lyric/v1?id=555')).json();
+	assert.equal(res.source.name, 'AMLL TTML DB');
+	assert.equal(res.tlyric.lyric, '[00:01.000]AMLL翻译');
+	assert.equal(res.romalrc.lyric, '');
+	assert.equal(res.ytlrc.lyric, '[00:01.000]AMLL翻译');
+	assert.equal('ttlrc' in res, false);
+	assert.equal('yromalrc' in res, false);
+});
+
+test('buildHubertFaYrc preserves lineTime when vocal onset is >250ms late', () => {
+	const { buildHubertFaYrc } = require('../src/lyric-utils.js');
+	const lines = [{ time: 10000, duration: 3000, originalLyric: '你好' }];
+	const alignedByIndex = new Map([
+		[0, [
+			{ text: '你', start_char: 0, end_char: 1, start_ms: 10800, end_ms: 11200 },
+			{ text: '好', start_char: 1, end_char: 2, start_ms: 11200, end_ms: 11700 },
+		]],
+	]);
+	const yrc = buildHubertFaYrc(lines, alignedByIndex);
+	assert.ok(yrc.startsWith('[10000,1700]'), `expected line to start at [10000,1700], got: ${yrc}`);
+});
+
+test('local track with mismatched resourceTrackId matches cloud ID and splits artist string for external search', async () => {
+	const zlib = require('zlib');
+	const qrcXml = '<?xml version="1.0" encoding="utf-8"?><QrcInfos><LyricInfo><Lyric_1 LyricType="1" LyricContent="[1000,2000]告(1000,500)诉(1500,500)我(2000,500)"/></LyricInfo></QrcInfos>';
+	const qrcDeflated = zlib.deflateSync(Buffer.from(qrcXml, 'utf8'));
+	const padded = new Uint8Array(Math.ceil(qrcDeflated.length / 8) * 8);
+	padded.set(qrcDeflated);
+
+	let searchedQuery = '';
+	let h;
+	h = createHarness({
+		playing: {
+			trackFileType: 'local',
+			resourceTrackId: 'local_abc',
+			originFromTrack: { lrcid: 535915977 },
+			curPlaying: {
+				localTrack: {
+					filename: 'C:/music/song.ncm',
+					encryptFile: true,
+					title: '异样的风暴中心.flac',
+					artist: '杉田朗/洛天依',
+					duration: 330000,
+				},
+			},
+		},
+		initialStorage: {
+			'hubertfa-lyrics-amll-enabled': 'false',
+			'hubertfa-lyrics-cross-platform-enabled': 'true',
+			'hubertfa-lyrics-auto-best-lyrics': 'false',
+		},
+		fetchImpl: async (url, init) => {
+			const u = String(url);
+			if (u.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+				const body = JSON.parse(init.body);
+				if (body.req?.method === 'DoSearchForQQMusicDesktop') {
+					searchedQuery = body.req.param.query;
+					return new Response(JSON.stringify({
+						req: {
+							data: {
+								body: {
+									song: {
+										list: [{
+											id: 999001,
+											mid: '00testmid',
+											name: '异样的风暴中心',
+											singer: [{ name: '杉田朗' }, { name: '洛天依' }],
+											interval: 330,
+										}],
+									},
+								},
+							},
+						},
+					}), { status: 200, headers: { 'content-type': 'application/json' } });
+				}
+				if (body.req?.method === 'GetPlayLyricInfo') {
+					return new Response(JSON.stringify({
+						req: { data: { lyric: qrcXml } },
+					}), { status: 200, headers: { 'content-type': 'application/json' } });
+				}
+			}
+			return new Response('', { status: 404 });
+		},
+	});
+
+	const updates = [];
+	const res = await h.api.alignLyrics({
+		songId: '535915977',
+		lines: [{ time: 1000, duration: 2000, originalLyric: '告诉我' }],
+		onUpdate: (u) => updates.push(u),
+	});
+	assert.equal(searchedQuery, '异样的风暴中心 杉田朗', `expected query to strip extension and split artists, got: ${searchedQuery}`);
+	assert.equal(res?.source?.name, 'QQ QRC');
+	assert.equal(updates.length, 1);
+});
+
+test('encrypted local track falls back to phoneme prediction and AudioData stream when external sources miss', async () => {
+	const abort = new AbortController();
+	const updates = [];
+	const h = createHarness({
+		playing: {
+			trackFileType: 'local',
+			resourceTrackId: 'local_abc',
+			originFromTrack: { lrcid: 535915977 },
+			curPlaying: {
+				localTrack: {
+					filename: 'C:/music/song.ncm',
+					encryptFile: true,
+					title: '异样的风暴中心',
+					artist: '杉田朗/洛天依',
+					duration: 330000,
+				},
+			},
+		},
+		initialStorage: {
+			'hubertfa-lyrics-amll-enabled': 'false',
+			'hubertfa-lyrics-cross-platform-enabled': 'false',
+			'hubertfa-lyrics-auto-best-lyrics': 'false',
+			'hubertfa-lyrics-online-enabled': 'true',
+		},
+	});
+	await h.api.alignLyrics({
+		songId: '535915977',
+		lines: [
+			{ time: 1000, duration: 2000, originalLyric: '告诉我未来会好吗' },
+			{ time: 4000, duration: 2000, originalLyric: '会变美吗' },
+		],
+		signal: abort.signal,
+		onUpdate: (u) => updates.push(u),
+	});
+	assert.ok(updates.length >= 1, 'must emit Layer 1 phoneme prediction for encrypted local track');
+	assert.ok(updates[0].yrc?.lyric, 'predicted update must contain YRC');
+	assert.ok(h.callbacks.has('audioplayer.onAudioData'), 'must attach AudioData stream fallback');
+	abort.abort();
 });

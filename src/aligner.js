@@ -372,13 +372,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 		if (winner?.sourceKey === 'amll' && winner.payload?.yrc?.lyric) {
 			runtimeState.stopStream();
 			notifyExternalWordLyrics(songIdStr, 'AMLL TTML DB');
-			const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-			const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 			const emitPayload = {
 				yrc: winner.payload.yrc,
 				...(winner.payload.lrc?.lyric ? { lrc: winner.payload.lrc } : {}),
-				...(!hasExistingT && winner.payload.tlyric?.lyric ? { tlyric: winner.payload.tlyric } : {}),
-				...(!hasExistingR && winner.payload.romalrc?.lyric ? { romalrc: winner.payload.romalrc } : {}),
+				tlyric: winner.payload.tlyric?.lyric ? winner.payload.tlyric : { version: 1, lyric: '' },
+				romalrc: winner.payload.romalrc?.lyric ? winner.payload.romalrc : { version: 1, lyric: '' },
 				...(winner.payload.amllRaw ? { amllRaw: winner.payload.amllRaw } : {}),
 				source: winner.payload.source || { name: 'AMLL TTML DB' },
 			};
@@ -390,13 +388,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 			runtimeState.stopStream();
 			const srcName = winner.payload.source?.name || winner.sourceKey;
 			if (songIdStr) notifyExternalWordLyrics(songIdStr, srcName);
-			const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-			const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 			const emitPayload = {
 				yrc: winner.payload.yrc,
 				...(winner.payload.lrc?.lyric ? { lrc: winner.payload.lrc } : {}),
-				...(!hasExistingT && winner.payload.tlyric?.lyric ? { tlyric: winner.payload.tlyric } : {}),
-				...(!hasExistingR && winner.payload.romalrc?.lyric ? { romalrc: winner.payload.romalrc } : {}),
+				tlyric: winner.payload.tlyric?.lyric ? winner.payload.tlyric : { version: 1, lyric: '' },
+				romalrc: winner.payload.romalrc?.lyric ? winner.payload.romalrc : { version: 1, lyric: '' },
 				source: winner.payload.source,
 			};
 			showStatus(`自动选择最佳歌词：${srcName}`);
@@ -449,13 +445,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 					if (amllPayload?.yrc?.lyric) {
 						runtimeState.stopStream();
 						notifyExternalWordLyrics(songIdStr, 'AMLL TTML DB');
-						const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-						const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 						const emitPayload = {
 							yrc: amllPayload.yrc,
 							...(amllPayload.lrc?.lyric ? { lrc: amllPayload.lrc } : {}),
-							...(!hasExistingT && amllPayload.tlyric?.lyric ? { tlyric: amllPayload.tlyric } : {}),
-							...(!hasExistingR && amllPayload.romalrc?.lyric ? { romalrc: amllPayload.romalrc } : {}),
+							tlyric: amllPayload.tlyric?.lyric ? amllPayload.tlyric : { version: 1, lyric: '' },
+							romalrc: amllPayload.romalrc?.lyric ? amllPayload.romalrc : { version: 1, lyric: '' },
 							...(amllPayload.amllRaw ? { amllRaw: amllPayload.amllRaw } : {}),
 							source: amllPayload.source || { name: 'AMLL TTML DB' },
 						};
@@ -474,13 +468,11 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 					if (extPayload?.yrc?.lyric) {
 						runtimeState.stopStream();
 						if (songIdStr) notifyExternalWordLyrics(songIdStr, extPayload.source?.name || src);
-						const hasExistingT = Boolean((typeof rawLyrics?.tlyric === 'string' ? rawLyrics.tlyric : rawLyrics?.tlyric?.lyric)?.trim());
-						const hasExistingR = Boolean((typeof rawLyrics?.romalrc === 'string' ? rawLyrics.romalrc : rawLyrics?.romalrc?.lyric)?.trim());
 						const emitPayload = {
 							yrc: extPayload.yrc,
 							...(extPayload.lrc?.lyric ? { lrc: extPayload.lrc } : {}),
-							...(!hasExistingT && extPayload.tlyric?.lyric ? { tlyric: extPayload.tlyric } : {}),
-							...(!hasExistingR && extPayload.romalrc?.lyric ? { romalrc: extPayload.romalrc } : {}),
+							tlyric: extPayload.tlyric?.lyric ? extPayload.tlyric : { version: 1, lyric: '' },
+							romalrc: extPayload.romalrc?.lyric ? extPayload.romalrc : { version: 1, lyric: '' },
 							source: extPayload.source,
 						};
 						showStatus(`已命中 ${extPayload.source?.name || src} 逐字歌词`);
@@ -497,7 +489,7 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 	}
 	const prevAudioPath = getUnencryptedLocalPath();
 	const prevPlaying = getStore()?.getState?.()?.playing;
-	const willStayOnline = !prevAudioPath && prevPlaying && prevPlaying.trackFileType !== 'local'
+	const willStayOnline = !prevAudioPath && prevPlaying
 		&& /^[1-9]\d*$/.test(String(songId)) && onlineEnabled() && isEnabled();
 	runtimeState.stopStream(willStayOnline);
 	showStatus('等待可用音源');
@@ -507,8 +499,17 @@ const alignLyrics = async ({ songId, lines, rawLyrics, startLineIndex = 0, signa
 	}
 	const audioPath = getUnencryptedLocalPath();
 	const playing = getStore()?.getState?.()?.playing;
-	const playingId = playing?.resourceTrackId || playing?.originFromTrack?.lrcid || playing?.originFromTrack?.track?.tid || playing?.curTrack?.id;
-	const online = !audioPath && playing && (!playingId || String(playingId) === String(songId)) && playing.trackFileType !== 'local'
+	const playingIds = [
+		playing?.resourceTrackId,
+		playing?.onlineResourceId,
+		playing?.curPlaying?.track?.id,
+		playing?.curPlaying?.id,
+		playing?.originFromTrack?.lrcid,
+		playing?.originFromTrack?.track?.tid,
+		playing?.curTrack?.id,
+	].map((v) => String(v ?? '').trim()).filter(Boolean);
+	const playingIdMatches = playingIds.length === 0 || playingIds.includes(String(songId ?? '').trim());
+	const online = !audioPath && playing && playingIdMatches
 		&& /^[1-9]\d*$/.test(String(songId)) && onlineEnabled();
 	if (!online && !AUDIO_EXT_PATTERN.test(audioPath)) return null;
 	if (!Array.isArray(lines) || lines.length === 0) return null;

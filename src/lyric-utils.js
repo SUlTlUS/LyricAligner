@@ -255,7 +255,7 @@ const buildHubertFaYrc = (lines, alignedByIndex) => {
 			const spans = buildAlignedLineSpans(line.originalLyric, aligned);
 			if (spans && spans.length > 0) {
 				const firstStart = spans[0].time;
-				const lineStart = (firstStart >= lineTime && firstStart - lineTime <= 250) ? lineTime : firstStart;
+				const lineStart = Math.min(lineTime, firstStart);
 				const lastSpan = spans[spans.length - 1];
 				const lineDuration = Math.max(1, (lastSpan.time + lastSpan.duration) - lineStart);
 				const encoded = spans

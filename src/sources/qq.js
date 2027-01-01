@@ -178,6 +178,37 @@ const unescapeXmlEntities = (s) => String(s ?? '')
 	.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
 	.replace(/&([a-zA-Z]+);/g, (m, k) => XML_ENTITY_MAP[k] ?? m);
 
+const normalizeQqAuxLyricToLrc = (raw, { isRoma = false } = {}) => {
+	let text = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+	if (!text) return '';
+	const xmlMatch = text.match(/LyricContent="([\s\S]*?)"/);
+	text = unescapeXmlEntities(xmlMatch ? xmlMatch[1] : text);
+	const out = [];
+	for (const rawLine of text.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		const qrcHead = line.match(/^\[(\d+),(\d+)\](.*)$/);
+		if (qrcHead) {
+			const lineStart = Number(qrcHead[1]);
+			if (!Number.isFinite(lineStart)) continue;
+			const plain = String(qrcHead[3] || '')
+				.replace(/\(\d+,\d+\)/g, '')
+				.replace(/\s+/g, ' ')
+				.trim();
+			if (!plain || plain === '//') continue;
+			out.push(`${formatLrcTimestamp(lineStart)}${plain}`);
+			continue;
+		}
+		const lrcHead = line.match(/^(\[\d{1,3}:\d{2}(?:\.\d{1,3})?\])(.*)$/);
+		if (lrcHead) {
+			const plain = isRoma ? lrcHead[2].replace(/\s+/g, ' ').trim() : lrcHead[2].trim();
+			if (!plain || plain === '//') continue;
+			out.push(`${lrcHead[1]}${plain}`);
+		}
+	}
+	return out.join('\n');
+};
+
 const parseQrcToYrcPayload = (qrcRaw, { transText = '', romaText = '' } = {}) => {
 	let text = String(qrcRaw ?? '').replace(/^\uFEFF/, '');
 	if (!text.trim()) return null;
@@ -215,8 +246,8 @@ const parseQrcToYrcPayload = (qrcRaw, { transText = '', romaText = '' } = {}) =>
 		}
 	}
 	if (yrcLines.length === 0) return null;
-	const cleanTrans = String(transText ?? '').trim();
-	const cleanRoma = String(romaText ?? '').trim();
+	const cleanTrans = normalizeQqAuxLyricToLrc(transText, { isRoma: false });
+	const cleanRoma = normalizeQqAuxLyricToLrc(romaText, { isRoma: true });
 	return {
 		yrc: { version: 1, lyric: yrcLines.join('\n') },
 		...(lrcLines.length > 0 ? { lrc: { version: 1, lyric: lrcLines.join('\n') } } : {}),

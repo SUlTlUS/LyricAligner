@@ -163,39 +163,59 @@ const getTrackMetaForFallback = (songId, rawLyrics) => {
 		|| playing?.originFromTrack?.track
 		|| playing?.originFromTrack
 		|| null;
-	const playingId = playing?.resourceTrackId
-		|| playing?.onlineResourceId
-		|| playing?.curPlaying?.track?.id
-		|| playing?.curPlaying?.id
-		|| playing?.originFromTrack?.lrcid
-		|| playing?.originFromTrack?.track?.tid
-		|| track?.id;
-	const idMatches = !songId || !playingId || String(playingId) === String(songId);
+	const localTrack = playing?.curPlaying?.localTrack || null;
+	const candidateIds = [
+		playing?.resourceTrackId,
+		playing?.onlineResourceId,
+		playing?.curPlaying?.track?.id,
+		playing?.curPlaying?.id,
+		playing?.curPlaying?.localTrack?.id,
+		playing?.originFromTrack?.lrcid,
+		playing?.originFromTrack?.track?.tid,
+		playing?.originFromTrack?.track?.id,
+		playing?.curTrack?.id,
+		track?.id,
+	].map((v) => String(v ?? '').trim()).filter(Boolean);
+	const songIdStr = String(songId ?? '').trim();
+	const idMatches = !songIdStr || candidateIds.length === 0 || candidateIds.includes(songIdStr);
 
-	const title = String(
-		(idMatches ? (track?.name || track?.title || playing?.resourceName || playing?.title) : '')
+	const rawTitle = String(
+		(idMatches ? (track?.name || track?.title || localTrack?.title || localTrack?.name || playing?.resourceName || playing?.title) : '')
 		|| rawLyrics?.songName
 		|| rawLyrics?.title
 		|| ''
 	).trim();
+	const title = rawTitle.replace(/\.(mp3|flac|wav|m4a|ogg|aac|opus|wma|ncm)$/i, '').trim();
+
+	const extractArtistsFrom = (obj) => {
+		if (!obj) return [];
+		if (Array.isArray(obj.artists)) {
+			return obj.artists.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
+		}
+		if (Array.isArray(obj.ar)) {
+			return obj.ar.map((a) => a?.name || '').filter(Boolean);
+		}
+		if (Array.isArray(obj.singers)) {
+			return obj.singers.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
+		}
+		if (typeof obj.artist === 'string' && obj.artist.trim()) {
+			return obj.artist.split(/[\/、,，]+/).map((s) => s.trim()).filter(Boolean);
+		}
+		return [];
+	};
 
 	let artists = [];
-	if (idMatches && track) {
-		if (Array.isArray(track.artists)) {
-			artists = track.artists.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
-		} else if (Array.isArray(track.ar)) {
-			artists = track.ar.map((a) => a?.name || '').filter(Boolean);
-		} else if (Array.isArray(track.singers)) {
-			artists = track.singers.map((a) => (typeof a === 'string' ? a : (a?.name || ''))).filter(Boolean);
-		} else if (typeof track.artist === 'string' && track.artist.trim()) {
-			artists = [track.artist.trim()];
+	if (idMatches) {
+		artists = extractArtistsFrom(track);
+		if (!artists.length && localTrack && localTrack !== track) {
+			artists = extractArtistsFrom(localTrack);
 		}
 	}
 	if (!artists.length && Array.isArray(rawLyrics?.artists)) {
 		artists = rawLyrics.artists.map((a) => String(a || '').trim()).filter(Boolean);
 	}
 	const msCandidate = idMatches
-		? (track?.duration || track?.dt || playing?.resourceDuration || 0)
+		? (track?.duration || track?.dt || localTrack?.duration || localTrack?.dt || playing?.resourceDuration || 0)
 		: 0;
 	const fallbackDur = Number(msCandidate) > 0
 		? Number(msCandidate)

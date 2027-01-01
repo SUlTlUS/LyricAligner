@@ -41,6 +41,7 @@ const parseKrcToYrcPayload = (krcText) => {
 	const yrcLines = [];
 	const lrcLines = [];
 	const lineStarts = [];
+	const langHeaders = [];
 	let tlyric = null;
 	let romalrc = null;
 
@@ -49,26 +50,7 @@ const parseKrcToYrcPayload = (krcText) => {
 		if (!line) continue;
 		const langMatch = line.match(/^\[language:([^\]]+)\]$/i);
 		if (langMatch) {
-			try {
-				const jsonStr = decodeUtf8Bytes(decodeBase64Bytes(langMatch[1].trim()));
-				const langObj = JSON.parse(jsonStr);
-				const items = Array.isArray(langObj?.content) ? langObj.content : [];
-				for (const item of items) {
-					const rows = Array.isArray(item?.lyricContent) ? item.lyricContent : [];
-					if (!rows.length) continue;
-					const built = [];
-					for (let i = 0; i < rows.length; i++) {
-						const cells = Array.isArray(rows[i]) ? rows[i] : [rows[i]];
-						const txt = cells.map((c) => String(c ?? '')).join('').trim();
-						if (!txt || i >= lineStarts.length) continue;
-						built.push(`${formatLrcTimestamp(lineStarts[i])}${txt}`);
-					}
-					if (built.length > 0) {
-						if (Number(item?.type) === 1 && !tlyric) tlyric = { version: 1, lyric: built.join('\n') };
-						else if (Number(item?.type) === 0 && !romalrc) romalrc = { version: 1, lyric: built.join('\n') };
-					}
-				}
-			} catch (_) {}
+			langHeaders.push(langMatch[1].trim());
 			continue;
 		}
 		const headMatch = line.match(/^\[(\d+),(\d+)\](.*)$/);
@@ -100,6 +82,33 @@ const parseKrcToYrcPayload = (krcText) => {
 	}
 
 	if (yrcLines.length === 0) return null;
+
+	// Parse [language:...] after lineStarts is complete (real KRC puts it in the header before lyrics).
+	for (const b64 of langHeaders) {
+		try {
+			const jsonStr = decodeUtf8Bytes(decodeBase64Bytes(b64));
+			const langObj = JSON.parse(jsonStr);
+			const items = Array.isArray(langObj?.content) ? langObj.content : [];
+			for (const item of items) {
+				const rows = Array.isArray(item?.lyricContent) ? item.lyricContent : [];
+				if (!rows.length) continue;
+				const itemType = Number(item?.type);
+				const built = [];
+				for (let i = 0; i < rows.length; i++) {
+					const cells = Array.isArray(rows[i]) ? rows[i] : [rows[i]];
+					const joined = cells.map((c) => String(c ?? '')).join('');
+					const txt = itemType === 0 ? joined.replace(/\s+/g, ' ').trim() : joined.trim();
+					if (!txt || i >= lineStarts.length) continue;
+					built.push(`${formatLrcTimestamp(lineStarts[i])}${txt}`);
+				}
+				if (built.length > 0) {
+					if (itemType === 1 && !tlyric) tlyric = { version: 1, lyric: built.join('\n') };
+					else if (itemType === 0 && !romalrc) romalrc = { version: 1, lyric: built.join('\n') };
+				}
+			}
+		} catch (_) {}
+	}
+
 	return {
 		yrc: { version: 1, lyric: yrcLines.join('\n') },
 		...(lrcLines.length > 0 ? { lrc: { version: 1, lyric: lrcLines.join('\n') } } : {}),
