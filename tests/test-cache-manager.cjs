@@ -386,3 +386,77 @@ test('timing cache migrates localStorage to IndexedDB, stores >32 songs, and rel
 	await new Promise((r) => setTimeout(r, 10));
 	assert.equal(mockIdb._dump('lyric-aligner-timings-db', 'timings').size, 0);
 });
+
+test('timingCacheLimit defaults to 500, clamps range, and trimTimingCacheToLimit evicts oldest entries', async () => {
+	const mockIdb = createMockIndexedDB();
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-amll-enabled'] = 'false';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+	storage['hubertfa-lyrics-local-onnx-enabled'] = 'true';
+
+	const loadWithLimit = (limitVal) => {
+		if (limitVal === undefined) delete storage['hubertfa-lyrics-cache-limit'];
+		else storage['hubertfa-lyrics-cache-limit'] = String(limitVal);
+		const store = { getState: () => ({ playing: { trackFileType: 'online', resourceTrackId: 1 } }), subscribe() {} };
+		const window = { setTimeout() {}, clearTimeout() {} };
+		const callbacks = new Map();
+		const channel = {
+			call() {},
+			registerCall: {
+				__rnpMultiplexer: {
+					addListener(name, cb) { callbacks.set(name, cb); },
+					removeListener(name) { callbacks.delete(name); },
+				},
+			},
+		};
+		vm.runInNewContext(MAIN_BUNDLE, {
+			window,
+			channel,
+			localStorage: storage,
+			indexedDB: mockIdb,
+			console,
+			Blob,
+			Event,
+			AbortController,
+			performance: { now: () => 0 },
+			document: {
+				dispatchEvent() {},
+				getElementById: () => ({
+					_reactRootContainer: { _internalRoot: { current: { memoizedProps: { store } } } },
+				}),
+			},
+			fetch: async () => { throw new Error('unexpected fetch'); },
+		});
+		return { api: window.rnpLyricAlignerBridge, callbacks };
+	};
+
+	const hDefault = loadWithLimit();
+	assert.equal(hDefault.api.getConfig().timingCacheLimit, 500);
+
+	assert.equal(loadWithLimit(10).api.getConfig().timingCacheLimit, 50);
+	assert.equal(loadWithLimit(99999).api.getConfig().timingCacheLimit, 10000);
+
+	// Seed 5 entries in IndexedDB and trim down to 2
+	const dbDump = new Map();
+	for (let i = 0; i < 5; i += 1) {
+		dbDump.set(`hubertfa-lyrics-timing-v5-${100 + i}-k`, makeTimingEntry({ songId: String(100 + i), songName: `S${i}`, updatedAt: 100 + i }));
+	}
+	for (const [k, v] of dbDump) storage[k] = v;
+	const { api } = loadWithLimit(200);
+	await api.waitForTimingCacheReady();
+	assert.equal(api.getCacheStats().totalSongs, 5);
+	// Touch oldest song S0 (songId 100) via cache hit (injectYrcIntoApiResponse triggers loadCurrentVersionTimingsByTime -> LRU touch)
+	const hitRes = api.injectYrcIntoApiResponse(
+		'https://music.163.com/api/song/lyric/v1?id=100',
+		{ lrc: { lyric: '[00:00.000]测' } },
+	);
+	assert.equal(hitRes.modified, true, 'expected S0 cache hit to trigger LRU touch');
+	const evicted = api.trimTimingCacheToLimit(2);
+	assert.equal(evicted, 3);
+	const remaining = api.listCachedSongs().map((s) => s.songName);
+	assert.deepEqual(Array.from(remaining), ['S0', 'S4']);
+});

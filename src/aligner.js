@@ -104,14 +104,53 @@ const readLocalBinaryFile = async (filePath, { signal, fs } = {}) => {
 	return null;
 };
 
-let cachedUserNcmCacheDirs = null;
-const SYSTEM_USER_DIRS = new Set(['all users', 'default', 'default user', 'public', 'desktop.ini']);
+let cachedWebpackRequire = null;
+const getNcmWebpackCacheDir = () => {
+	try {
+		if (!cachedWebpackRequire && typeof window !== 'undefined' && Array.isArray(window.webpackJsonp)) {
+			const probeId = '__la_storage_probe__';
+			window.webpackJsonp.push([
+				[probeId],
+				{ [probeId](_m, _e, req) { cachedWebpackRequire = req; } },
+				[[probeId]],
+			]);
+		}
+		const cache = cachedWebpackRequire?.c;
+		if (!cache || typeof cache !== 'object') return '';
+		for (const mod of Object.values(cache)) {
+			const ex = mod?.exports;
+			if (!ex || typeof ex !== 'object') continue;
+			if (typeof ex._cacheDir === 'string' && ex._cacheDir.trim()) return ex._cacheDir.trim();
+			for (const val of Object.values(ex)) {
+				if (val && typeof val === 'object') {
+					const dir = typeof val.cacheDir === 'string' ? val.cacheDir : (typeof val._cacheDir === 'string' ? val._cacheDir : '');
+					if (dir && dir.trim()) return dir.trim();
+				}
+			}
+		}
+	} catch (_) {}
+	return '';
+};
 
-const getNcmCacheDirs = async ({ fs } = {}) => {
+const getNcmCacheDirs = async () => {
 	const dirs = [];
 	try {
 		const custom = typeof localStorage !== 'undefined' ? localStorage.getItem('hfa_ncm_cache_dir') : '';
 		if (custom && String(custom).trim()) dirs.push(String(custom).trim().replace(/[\\/]+$/, ''));
+	} catch (_) {}
+	try {
+		const webpackCache = getNcmWebpackCacheDir().replace(/[\\/]+$/, '');
+		if (webpackCache) {
+			dirs.push(webpackCache);
+			if (!/[\\/]Cache[\\/]Cache$/i.test(webpackCache)) dirs.push(webpackCache + '\\Cache');
+		}
+	} catch (_) {}
+	try {
+		const ncmSettingCache = String(getStore()?.getState?.()?.setting?.storageCachePath || '').trim().replace(/[\\/]+$/, '');
+		if (ncmSettingCache) {
+			dirs.push(ncmSettingCache);
+			if (!/[\\/]Cache[\\/]Cache$/i.test(ncmSettingCache)) dirs.push(ncmSettingCache + '\\Cache');
+		}
 	} catch (_) {}
 	try {
 		if (typeof betterncm !== 'undefined' && typeof betterncm?.ncm?.getCachePath === 'function') {
@@ -138,40 +177,6 @@ const getNcmCacheDirs = async ({ fs } = {}) => {
 			}
 		}
 	} catch (_) {}
-	if (dirs.length === 0) {
-		if (!fs && Array.isArray(cachedUserNcmCacheDirs) && cachedUserNcmCacheDirs.length > 0) {
-			dirs.push(...cachedUserNcmCacheDirs);
-		} else {
-			try {
-				const fsApi = fs || (typeof betterncm !== 'undefined' ? betterncm?.fs : null);
-				if (fsApi && typeof fsApi.readDir === 'function') {
-					const userEntries = await fsApi.readDir('C:\\Users');
-					if (Array.isArray(userEntries) && userEntries.length > 0) {
-						const discovered = [];
-						for (const rawEntry of userEntries) {
-							const entry = String(rawEntry || '').trim();
-							if (!entry) continue;
-							const base = (entry.split(/[\\/]/).pop() || '').toLowerCase();
-							if (!base || SYSTEM_USER_DIRS.has(base)) continue;
-							const userDir = /[\\/]/.test(entry) ? entry.replace(/[\\/]+$/, '') : `C:\\Users\\${entry}`;
-							const candidate = `${userDir}\\AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache`;
-							if (typeof fsApi.exists === 'function') {
-								try {
-									if (await fsApi.exists(candidate)) discovered.push(candidate);
-								} catch (_) {}
-							} else {
-								discovered.push(candidate);
-							}
-						}
-						if (discovered.length > 0) {
-							if (!fs) cachedUserNcmCacheDirs = discovered;
-							dirs.push(...discovered);
-						}
-					}
-				}
-			} catch (_) {}
-		}
-	}
 	return Array.from(new Set(dirs));
 };
 

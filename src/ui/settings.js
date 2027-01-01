@@ -15,6 +15,8 @@ const {
 	isEnabled,
 	showStatus,
 	interceptApiEnabled,
+	amllEnabled,
+	crossPlatformEnabled,
 	autoBestLyricsEnabled,
 	localOnnxEnabled,
 	cacheAlignEnabled,
@@ -141,6 +143,42 @@ const registerSettingsPanel = () => {
 						config: getPublicConfig(),
 					});
 					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+				}
+			));
+
+			pluginGroup.appendChild(makeToggleCard(
+				'启用 AMLL 歌词库',
+				'默认开启。仅向 AMLL 镜像发送数字歌曲 ID 以匹配逐字 TTML 歌词（不含账号凭据、音频或本地路径）。',
+				amllEnabled(),
+				(checked) => {
+					writeSetting('amll-enabled', checked);
+					skippedWordLyricSongs.clear();
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'amllEnabled',
+						value: Boolean(checked),
+						shouldReloadLyrics: true,
+						config: getPublicConfig(),
+					});
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+					probeSourcesAvailability();
+				}
+			));
+
+			pluginGroup.appendChild(makeToggleCard(
+				'启用跨平台歌词检索（QQ / 酷狗）',
+				'默认开启。QQ 音乐发送歌名 + 第一艺人；酷狗音乐发送歌名 + 第一艺人 + 时长（ms），用于匹配并本地解密逐字歌词。',
+				crossPlatformEnabled(),
+				(checked) => {
+					writeSetting('cross-platform-enabled', checked);
+					skippedWordLyricSongs.clear();
+					emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+						key: 'crossPlatformEnabled',
+						value: Boolean(checked),
+						shouldReloadLyrics: true,
+						config: getPublicConfig(),
+					});
+					document.dispatchEvent(new Event('rnp-lyric-format-changed'));
+					probeSourcesAvailability();
 				}
 			));
 
@@ -293,7 +331,7 @@ const registerSettingsPanel = () => {
 						config: getPublicConfig(),
 					});
 					if (checked) {
-						initLocalOnnxEngine().catch(() => {});
+						initLocalOnnxEngine({ allowDownload: false }).catch(() => {});
 					}
 				}
 			));
@@ -330,7 +368,7 @@ const registerSettingsPanel = () => {
 			onnxHead.append(onnxCardTitle, onnxBadge);
 			const onnxStatusDesc = document.createElement('div');
 			onnxStatusDesc.className = 'hfa-card-desc';
-			onnxStatusDesc.textContent = '点击「下载 / 加载」自动获取模型与发音词典，也可手动导入本地文件。';
+			onnxStatusDesc.textContent = '已内置 ORT 运行时。点击「下载 / 加载」后才下载模型（2.3 MB / 7.5 MB）与发音词典（4.0 MB），并自动校验 SHA-256。';
 
 			const runtimeDesc = document.createElement('div');
 			runtimeDesc.className = 'hfa-card-desc';
@@ -504,7 +542,7 @@ const registerSettingsPanel = () => {
 					onnxBadge.className = 'hfa-badge';
 					onnxBadge.textContent = (st.hasModel && st.hasPron) ? '已导入' : '未加载';
 				}
-				onnxStatusDesc.textContent = st.message || '点击「下载 / 加载」自动获取模型与发音词典，也可手动导入本地文件。';
+				onnxStatusDesc.textContent = st.message || '已内置 ORT 运行时。点击「下载 / 加载」后才下载模型（2.3 MB / 7.5 MB）与发音词典（4.0 MB），并自动校验 SHA-256。';
 			});
 			refreshLocalOnnxCacheStatus().catch(() => {});
 
@@ -541,7 +579,7 @@ const registerSettingsPanel = () => {
 				});
 				refreshLocalOnnxCacheStatus().catch(() => {});
 				if (localOnnxEnabled()) {
-					initLocalOnnxEngine({ forceDownload: false }).catch(() => {});
+					initLocalOnnxEngine({ forceDownload: false, allowDownload: false }).catch(() => {});
 				}
 			});
 

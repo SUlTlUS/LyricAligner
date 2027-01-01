@@ -1,6 +1,6 @@
 {
   "name": "lyric-aligner",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "BetterNCM standalone word-by-word lyric aligner plugin (on-device Neri ONNX WASM, frontend phoneme prediction, AMLL/QQ/Kugou sources).",
   "license": "MIT",

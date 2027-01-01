@@ -2506,3 +2506,62 @@ test('layer 2: chorus reuse matches across punctuation, whitespace, and case dif
 	const babyEnd = babyParts[babyParts.length - 1].time + babyParts[babyParts.length - 1].duration;
 	assert.equal(babyEnd, 12000);
 });
+
+test('XHR lyric API interception uses AMLL cache without throwing ReferenceError', async () => {
+	const storage = Object.create({
+		getItem(k) { return this[k] ?? null; },
+		setItem(k, v) { this[k] = v; },
+		removeItem(k) { delete this[k]; },
+	});
+	storage['hubertfa-lyrics-intercept-api'] = 'true';
+	storage['hubertfa-lyrics-amll-enabled'] = 'true';
+	storage['hubertfa-lyrics-cross-platform-enabled'] = 'false';
+
+	const rawResponse = JSON.stringify({
+		lrc: { lyric: '[00:01.000]你好\n[00:03.000]世界' },
+	});
+	function MockXHR() {
+		this.readyState = 4;
+		this.status = 200;
+		this.responseType = '';
+		this._url = '';
+	}
+	MockXHR.prototype.open = function open(_method, url) {
+		this._url = url;
+	};
+	MockXHR.prototype.send = function send() {};
+	Object.defineProperty(MockXHR.prototype, 'responseText', {
+		configurable: true,
+		get() { return rawResponse; },
+	});
+	Object.defineProperty(MockXHR.prototype, 'response', {
+		configurable: true,
+		get() { return rawResponse; },
+	});
+
+	const sampleTtml = '<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:02.000">你</span><span begin="00:02.000" end="00:03.000">好</span></p></div></body></tt>';
+	const window = { setTimeout() {}, clearTimeout() {}, XMLHttpRequest: MockXHR };
+	vm.runInNewContext(MAIN_BUNDLE, {
+		window,
+		localStorage: storage,
+		XMLHttpRequest: MockXHR,
+		console,
+		Blob,
+		Event,
+		AbortController,
+		document: { dispatchEvent() {}, getElementById() { return null; } },
+		fetch: async () => ({ ok: true, status: 200, async text() { return sampleTtml; } }),
+	});
+	const api = window.rnpLyricAlignerBridge;
+	const hit = await api.fetchAmllTtmlLyrics('12345', {
+		fetchImpl: async () => ({ ok: true, status: 200, async text() { return sampleTtml; } }),
+	});
+	assert.ok(hit?.yrc?.lyric);
+
+	const xhr = new MockXHR();
+	xhr.open('GET', 'https://music.163.com/api/song/lyric/v1?id=12345');
+	xhr.send();
+	const out = JSON.parse(xhr.responseText);
+	assert.ok(out.yrc && out.yrc.lyric, 'XHR lyric response must have YRC injected');
+	assert.equal(out.source?.name, 'AMLL TTML DB', 'XHR path must resolve cached AMLL lyrics without throwing ReferenceError');
+});

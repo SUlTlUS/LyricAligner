@@ -1,46 +1,101 @@
 'use strict';
 
-// Clean-room MIT browser-side loader & IndexedDB cache for onnxruntime-web (WASM) + Neri ONNX assets.
+// Clean-room MIT browser-side loader & IndexedDB cache for bundled onnxruntime-web (WASM) + Neri ONNX assets.
 const {
-	DEFAULT_ORT_URL,
-	DEFAULT_ORT_WASM_PATHS,
-	ORT_CDN_BASES,
+	ASSET_SHA256,
 	buildMirrorDownloadUrls,
 	localOnnxEnabled,
 	getOnnxModelVariant,
 	getDefaultOnnxModelUrl,
 	getOnnxModelUrl,
 	getOnnxPronUrl,
-	getOrtUrl,
+	readSetting,
+	writeSetting,
 } = require('../config');
 const { audioBuffer, mixChannels } = require('./audio');
 const { defaultNeriEngine } = require('./engine');
-
 const { startWorker } = require('./worker-client');
-const ortSources = new WeakMap();
-const wasmBlobs = new WeakMap();
 
 const DB_NAME = 'lyric-aligner-onnx-cache';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'blobs';
 const KEY_MODEL = 'model';
-const KEY_PRON = 'pron';
-const KEY_ORT_JS = 'ort-js';
-const KEY_ORT_WASM_SIMD = 'ort-wasm-simd';
-const isValidWasmMagic = (bytes) => (
-	Boolean(bytes)
-	&& bytes.byteLength >= 8
-	&& bytes[0] === 0x00 // \0
-	&& bytes[1] === 0x61 // a
-	&& bytes[2] === 0x73 // s
-	&& bytes[3] === 0x6d // m
-);
-const getModelCacheKey = (variant = getOnnxModelVariant()) => (variant === 'fp32' ? 'model-fp32' : 'model-int8');
+const KEY_PRON = 'pron-v1';
+const getModelCacheKey = (variant = getOnnxModelVariant()) => (variant === 'fp32' ? 'model-fp32-v1' : 'model-int8-v1');
+const VALID_CACHE_KEYS = new Set(['model-int8-v1', 'model-fp32-v1', 'pron-v1']);
+const MAX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
 const getLocalModelFilenames = (variant = getOnnxModelVariant()) => (
 	variant === 'fp32'
 		? ['nla-t-v3-fp32.onnx', 'model.onnx']
 		: ['nla-t-v3-int8.onnx', 'model.onnx']
 );
+
+const SHA256_K = new Uint32Array([
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const sha256PureJs = (bytes) => {
+	const len = bytes.byteLength;
+	const bitLen = len * 8;
+	const paddedLen = Math.ceil((len + 9) / 64) * 64;
+	const buf = new Uint8Array(paddedLen);
+	buf.set(bytes, 0);
+	buf[len] = 0x80;
+	const view = new DataView(buf.buffer);
+	const hi = Math.floor(bitLen / 0x100000000);
+	const lo = bitLen >>> 0;
+	view.setUint32(paddedLen - 8, hi, false);
+	view.setUint32(paddedLen - 4, lo, false);
+
+	let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+	let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+	const w = new Uint32Array(64);
+	const ror = (x, n) => (x >>> n) | (x << (32 - n));
+
+	for (let off = 0; off < paddedLen; off += 64) {
+		for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false);
+		for (let i = 16; i < 64; i += 1) {
+			const s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+			const s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+			w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+		}
+		let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+		for (let i = 0; i < 64; i += 1) {
+			const S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
+			const ch = (e & f) ^ (~e & g);
+			const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+			const S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
+			const maj = (a & b) ^ (a & c) ^ (b & c);
+			const temp2 = (S0 + maj) >>> 0;
+			h = g; g = f; f = e; e = (d + temp1) >>> 0;
+			d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+		}
+		h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+		h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+	}
+	return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, '0')).join('');
+};
+
+const sha256Hex = async (raw) => {
+	const bytes = toUint8(raw) || new Uint8Array(0);
+	const subtle = (typeof crypto !== 'undefined' && crypto?.subtle)
+		|| (typeof globalThis !== 'undefined' && globalThis?.crypto?.subtle);
+	if (subtle && typeof subtle.digest === 'function') {
+		try {
+			const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+			const digest = await subtle.digest('SHA-256', copy);
+			return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+		} catch (_) {}
+	}
+	return sha256PureJs(bytes);
+};
 
 const memCache = new Map();
 const statusListeners = new Set();
@@ -108,9 +163,24 @@ const openCacheDb = () => new Promise((resolve, reject) => {
 			const db = req.result;
 			if (!db.objectStoreNames.contains(STORE_NAME)) {
 				db.createObjectStore(STORE_NAME);
+			} else {
+				try {
+					const store = req.transaction.objectStore(STORE_NAME);
+					if (typeof store.getAllKeys === 'function') {
+						const kReq = store.getAllKeys();
+						kReq.onsuccess = () => {
+							for (const k of (kReq.result || [])) {
+								if (!VALID_CACHE_KEYS.has(String(k))) {
+									try { store.delete(k); } catch (_) {}
+								}
+							}
+						};
+					}
+				} catch (_) {}
 			}
 		};
 		req.onsuccess = () => resolve(req.result);
+		req.onblocked = () => resolve(null);
 		req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
 	} catch (err) {
 		reject(err);
@@ -155,17 +225,38 @@ const cacheGet = async (key) => {
 };
 
 const cachePut = async (key, raw) => {
+	if (!VALID_CACHE_KEYS.has(key)) return false;
 	const bytes = toUint8(raw);
-	if (!bytes || !bytes.byteLength) return false;
+	if (!bytes || !bytes.byteLength || bytes.byteLength > MAX_CACHE_ENTRY_BYTES) return false;
 	memCache.set(key, bytes);
 	try {
 		const db = await openCacheDb();
 		if (!db) return true;
 		return await new Promise((resolve, reject) => {
 			const tx = db.transaction(STORE_NAME, 'readwrite');
+			const store = tx.objectStore(STORE_NAME);
 			const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-			const req = tx.objectStore(STORE_NAME).put(copy, key);
+			const req = store.put(copy, key);
 			req.onsuccess = () => {
+				try {
+					if (typeof store.getAllKeys === 'function') {
+						const kReq = store.getAllKeys();
+						kReq.onsuccess = () => {
+							for (const k of (kReq.result || [])) {
+								if (!VALID_CACHE_KEYS.has(String(k))) {
+									try { store.delete(k); } catch (_) {}
+								}
+							}
+							db.close();
+							resolve(true);
+						};
+						kReq.onerror = () => {
+							db.close();
+							resolve(true);
+						};
+						return;
+					}
+				} catch (_) {}
 				db.close();
 				resolve(true);
 			};
@@ -232,7 +323,7 @@ const refreshLocalOnnxCacheStatus = async () => {
 		cacheHas(modelKey),
 		cacheHas(KEY_PRON),
 	]);
-	const ortLoaded = Boolean(typeof window !== 'undefined' && window?.ort?.InferenceSession);
+	const ortLoaded = true;
 	const ready = defaultNeriEngine.isReady() && loadedVariant === variant;
 	const variantLabel = variant === 'fp32' ? '标准版' : '轻量版';
 	if (status.variant === variant && (status.state === 'loading' || status.state === 'error')) {
@@ -299,211 +390,6 @@ const readLocalAssetFromBetterNcm = async (candidates, validate) => {
 	return null;
 };
 
-const evalOrtScriptText = (code) => {
-	if (!code || typeof code !== 'string') return false;
-	// ort.min.js v1.17.3 uses top-level `var ort = ...`, so return it explicitly from Function scope.
-	const fn = new Function(`${code}\n;return typeof ort !== 'undefined' ? ort : (typeof globalThis !== 'undefined' ? globalThis.ort : undefined);`);
-	const mod = fn.call(typeof window !== 'undefined' ? window : globalThis);
-	if (mod && mod.InferenceSession) {
-		ortSources.set(mod, code);
-		if (typeof window !== 'undefined') window.ort = mod;
-		return true;
-	}
-	return Boolean(typeof window !== 'undefined' && window?.ort?.InferenceSession);
-};
-
-const tryLoadLocalOrtWeb = async () => {
-	if (typeof betterncm === 'undefined' || !betterncm?.fs) return null;
-	try {
-		const ortRel = `${LOCAL_MODELS_DIR}/ort.min.js`;
-		if (typeof betterncm.fs.exists === 'function' && !(await betterncm.fs.exists(ortRel))) {
-			return null;
-		}
-		if (typeof betterncm.fs.readFileText !== 'function') return null;
-		const code = await betterncm.fs.readFileText(ortRel);
-		if (!code || !evalOrtScriptText(code)) return null;
-		const ort = window.ort;
-		let wasmMap = null;
-		if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob === 'function') {
-			const simdBytes = await readBetterncmLocalBinary(`${LOCAL_MODELS_DIR}/ort-wasm-simd.wasm`);
-			const baseBytes = await readBetterncmLocalBinary(`${LOCAL_MODELS_DIR}/ort-wasm.wasm`);
-			if (simdBytes || baseBytes) {
-				wasmMap = {};
-				if (simdBytes) {
-					wasmBlobs.set(ort, new Blob([simdBytes], { type: 'application/wasm' }));
-					wasmMap['ort-wasm-simd.wasm'] = URL.createObjectURL(new Blob([simdBytes], { type: 'application/wasm' }));
-				}
-				if (baseBytes) {
-					wasmMap['ort-wasm.wasm'] = URL.createObjectURL(new Blob([baseBytes], { type: 'application/wasm' }));
-				}
-			}
-		}
-		if (wasmMap && ort.env?.wasm) {
-			ort.env.wasm.wasmPaths = wasmMap;
-		} else if (typeof betterncm.fs.mountDir === 'function') {
-			const mounted = await betterncm.fs.mountDir(LOCAL_MODELS_DIR);
-			if (mounted && ort.env?.wasm) {
-				ort.env.wasm.wasmPaths = mounted.endsWith('/') ? mounted : mounted + '/';
-			}
-		}
-		if (ort.env?.wasm) {
-			ort.env.wasm.numThreads = 1;
-			ort.env.wasm.simd = true;
-		}
-		return ort;
-	} catch (_) {
-		return null;
-	}
-};
-
-const loadScriptOnce = (src) => new Promise((resolve, reject) => {
-	const script = document.createElement('script');
-	script.src = src;
-	script.async = true;
-	script.onload = () => resolve();
-	script.onerror = () => reject(new Error(`脚本加载失败: ${safeHost(src)}`));
-	document.head.appendChild(script);
-});
-
-const fetchScriptText = async (src, timeoutMs = 20000) => {
-	const fn = typeof fetch === 'function' ? fetch : null;
-	if (!fn) throw new Error('当前环境无可用 fetch');
-	const controller = typeof AbortController === 'function' ? new AbortController() : null;
-	const timer = (controller && typeof setTimeout === 'function' && timeoutMs > 0)
-		? setTimeout(() => controller.abort(), timeoutMs)
-		: null;
-	try {
-		const resp = await fn(src, { cache: 'force-cache', ...(controller ? { signal: controller.signal } : {}) });
-		if (!resp || !resp.ok) throw new Error(`HTTP ${resp?.status ?? 'error'}`);
-		const text = await resp.text();
-		if (!text || text.length < 1000) throw new Error('脚本内容异常');
-		return text;
-	} finally {
-		if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
-	}
-};
-
-const loadOrtWeb = async ({ ortUrl = getOrtUrl(), wasmPaths = DEFAULT_ORT_WASM_PATHS, fetchImpl, forceDownload = false } = {}) => {
-	let ort = (typeof window !== 'undefined' && window?.ort) ? window.ort : null;
-	if (!ort?.InferenceSession) {
-		const localOrt = await tryLoadLocalOrtWeb();
-		if (localOrt) return localOrt;
-
-		const customUrl = String(ortUrl ?? '').trim();
-		const jsCandidates = [];
-		const wasmCandidates = [];
-		if (customUrl && customUrl !== DEFAULT_ORT_URL) {
-			const base = wasmPaths || customUrl.replace(/[^/]+$/, '');
-			jsCandidates.push(customUrl);
-			wasmCandidates.push((base.endsWith('/') ? base : base + '/') + 'ort-wasm-simd.wasm');
-		}
-		for (const base of ORT_CDN_BASES) {
-			const b = base.endsWith('/') ? base : base + '/';
-			if (!jsCandidates.includes(b + 'ort.min.js')) jsCandidates.push(b + 'ort.min.js');
-			if (!wasmCandidates.includes(b + 'ort-wasm-simd.wasm')) wasmCandidates.push(b + 'ort-wasm-simd.wasm');
-		}
-
-		// 1. Load & persist ort.min.js in IndexedDB
-		const cachedJsBytes = forceDownload ? null : await cacheGet(KEY_ORT_JS);
-		if (cachedJsBytes && cachedJsBytes.byteLength >= 1000) {
-			try {
-				const code = new TextDecoder('utf-8').decode(cachedJsBytes);
-				if (evalOrtScriptText(code)) ort = window.ort;
-			} catch (_) {}
-		}
-		if (!ort?.InferenceSession) {
-			let lastErr = null;
-			try {
-				const jsBytes = await downloadFromCandidateUrls(jsCandidates, fetchImpl, {
-					label: '运行脚本',
-					localFilename: 'ort.min.js',
-					validate: (b) => b.byteLength >= 1000,
-					allowText: true,
-					connectTimeoutMs: 15000,
-					stallTimeoutMs: 25000,
-				});
-				const code = new TextDecoder('utf-8').decode(jsBytes);
-				if (evalOrtScriptText(code)) {
-					ort = window.ort;
-					await cachePut(KEY_ORT_JS, jsBytes);
-				}
-			} catch (err) {
-				lastErr = err;
-			}
-			if (!ort?.InferenceSession && typeof document !== 'undefined' && document?.head && typeof document.createElement === 'function') {
-				for (const scriptUrl of jsCandidates) {
-					try {
-						emitStatus({ state: 'loading', message: '正在加载运行脚本…' });
-						await loadScriptOnce(scriptUrl);
-						if (window.ort?.InferenceSession) {
-							ort = window.ort;
-							ortSources.set(ort, { url: scriptUrl });
-							break;
-						}
-					} catch (err) {
-						lastErr = err;
-					}
-				}
-			}
-			if (!ort?.InferenceSession) {
-				throw lastErr || new Error('onnxruntime-web 加载失败（所有镜像均不可用）');
-			}
-		}
-
-		// 2. Load & persist ort-wasm-simd.wasm in IndexedDB and expose via Blob URL
-		let wasmConfigured = false;
-		if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob === 'function') {
-			let wasmBytes = forceDownload ? null : await cacheGet(KEY_ORT_WASM_SIMD);
-			if (!wasmBytes || !isValidWasmMagic(wasmBytes)) {
-				wasmBytes = forceDownload ? null : await readBetterncmLocalBinary(`${LOCAL_MODELS_DIR}/ort-wasm-simd.wasm`);
-				if (wasmBytes && isValidWasmMagic(wasmBytes)) {
-					await cachePut(KEY_ORT_WASM_SIMD, wasmBytes);
-				} else {
-					wasmBytes = null;
-				}
-			}
-			if (!wasmBytes) {
-				wasmBytes = await downloadFromCandidateUrls(wasmCandidates, fetchImpl, {
-					label: '运行组件',
-					localFilename: 'ort-wasm-simd.wasm',
-					validate: isValidWasmMagic,
-					connectTimeoutMs: 15000,
-					stallTimeoutMs: 30000,
-				});
-				await cachePut(KEY_ORT_WASM_SIMD, wasmBytes);
-			}
-			if (wasmBytes && isValidWasmMagic(wasmBytes) && ort.env?.wasm) {
-				const blob = new Blob([wasmBytes], { type: 'application/wasm' });
-				wasmBlobs.set(ort, blob);
-				const blobUrl = URL.createObjectURL(blob);
-				ort.env.wasm.wasmPaths = {
-					'ort-wasm-simd.wasm': blobUrl,
-					'ort-wasm.wasm': blobUrl,
-				};
-				wasmConfigured = true;
-			}
-		}
-
-		if (ort.env?.wasm) {
-			ort.env.wasm.numThreads = 1;
-			ort.env.wasm.simd = true;
-			if (!wasmConfigured) {
-				ort.env.wasm.wasmPaths = wasmPaths || ORT_CDN_BASES[0];
-			}
-		}
-		return ort;
-	}
-	if (ort.env?.wasm) {
-		// Safe defaults for Chromium 91 without SharedArrayBuffer / COOP-COEP headers
-		ort.env.wasm.numThreads = 1;
-		ort.env.wasm.simd = true;
-		if (wasmPaths && !ort.env.wasm.wasmPaths) {
-			ort.env.wasm.wasmPaths = wasmPaths;
-		}
-	}
-	return ort;
-};
-
 const looksLikeHtml = (bytes) => {
 	if (!bytes || bytes.byteLength < 6) return false;
 	const head = String.fromCharCode(...Array.from(bytes.subarray(0, 16))).trimStart().toLowerCase();
@@ -528,73 +414,10 @@ const isValidOnnxModelBytes = (bytes, { minBytes = 500 * 1024 } = {}) => (
 	&& !looksLikeJsonError(bytes)
 );
 
-const downloadViaBetterncmCurl = async (candidates, localFilename, { validate, label = '资源' } = {}) => {
-	if (typeof betterncm === 'undefined' || typeof betterncm?.app?.exec !== 'function' || typeof betterncm?.fs?.readFile !== 'function') {
-		return null;
-	}
-	if (!/^[A-Za-z0-9._-]+$/.test(String(localFilename || ''))) return null;
-	let dataPath = 'C:\\betterncm';
-	try {
-		if (typeof betterncm.app.getDataPath === 'function') {
-			const got = String((await betterncm.app.getDataPath()) || '').trim();
-			if (got) dataPath = got;
-		}
-	} catch (_) {}
-	dataPath = dataPath.replace(/\//g, '\\').replace(/\\+$/, '');
-	if (/["&|<>^`%]/.test(dataPath)) return null;
-	const absDir = `${dataPath}\\${LOCAL_MODELS_DIR}`;
-	const absFinal = `${absDir}\\${localFilename}`;
-	const absTmp = `${absFinal}.tmp`;
-	const absDone = `${absFinal}.done`;
-	const relFinal = `${LOCAL_MODELS_DIR}/${localFilename}`;
-	const relTmp = `${relFinal}.tmp`;
-	const relDone = `${relFinal}.done`;
-	try { await betterncm.fs.mkdir?.(LOCAL_MODELS_DIR); } catch (_) {}
-
-	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-	const cleanup = async () => {
-		try { await betterncm.fs.remove?.(relTmp); } catch (_) {}
-		try { await betterncm.fs.remove?.(relDone); } catch (_) {}
-	};
-
-	for (const cand of candidates) {
-		if (!/^https:\/\/[^\s"&|<>^`%]+$/.test(cand)) continue;
-		const host = safeHost(cand);
-		emitStatus({ state: 'loading', message: `正在通过系统下载${label} (${host})…` });
-		await cleanup();
-		const cmd = `cmd /c mkdir "${absDir}" 2>nul & (curl.exe -fSL --connect-timeout 15 --max-time 180 -o "${absTmp}" "${cand}" && move /y "${absTmp}" "${absFinal}" >nul && echo ok>"${absDone}" || echo fail>"${absDone}")`;
-		try {
-			betterncm.app.exec(cmd, false, true);
-		} catch (_) {
-			continue;
-		}
-		const deadline = Date.now() + 185000;
-		let finished = false;
-		while (Date.now() < deadline) {
-			await sleep(500);
-			try {
-				if (typeof betterncm.fs.exists === 'function' && await betterncm.fs.exists(relDone)) {
-					finished = true;
-					break;
-				}
-			} catch (_) {}
-		}
-		if (finished) {
-			const bytes = await readBetterncmLocalBinary(relFinal);
-			await cleanup();
-			if (bytes && bytes.byteLength > 0 && !looksLikeHtml(bytes) && (typeof validate !== 'function' || validate(bytes))) {
-				return bytes;
-			}
-		} else {
-			await cleanup();
-		}
-	}
-	return null;
-};
-
-const downloadFromCandidateUrls = async (candidates, fetchImpl, { validate, label = '资源', localFilename = '', allowText = false, connectTimeoutMs = 15000, stallTimeoutMs = 30000 } = {}) => {
+const downloadFromCandidateUrls = async (candidates, fetchImpl, { validate, expectedSha256 = '', label = '资源', allowText = false, connectTimeoutMs = 15000, stallTimeoutMs = 30000 } = {}) => {
 	const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
 	if (!Array.isArray(candidates) || !candidates.length) throw new Error(`未配置${label} URL`);
+	const wantedHash = String(expectedSha256 || '').trim().toLowerCase();
 
 	const errors = [];
 	if (fn) {
@@ -668,6 +491,13 @@ const downloadFromCandidateUrls = async (candidates, fetchImpl, { validate, labe
 					errors.push(`${host}: 返回无效内容`);
 					continue;
 				}
+				if (wantedHash) {
+					const actualHash = await sha256Hex(bytes);
+					if (actualHash !== wantedHash) {
+						errors.push(`${host}: SHA-256 校验失败`);
+						continue;
+					}
+				}
 				return bytes;
 			} catch (err) {
 				errors.push(err?.name === 'AbortError'
@@ -681,10 +511,6 @@ const downloadFromCandidateUrls = async (candidates, fetchImpl, { validate, labe
 		errors.push('无可用 fetch');
 	}
 
-	if (!fetchImpl && localFilename) {
-		const nativeBytes = await downloadViaBetterncmCurl(candidates, localFilename, { validate, label });
-		if (nativeBytes) return nativeBytes;
-	}
 	throw new Error(`${label}下载失败（已尝试 ${candidates.length} 个源）：${errors.slice(0, 3).join(' | ')}`);
 };
 
@@ -706,32 +532,50 @@ const importLocalOnnxAsset = async (kind, arrayBuffer) => {
 	if (!bytes || !bytes.byteLength) {
 		throw new Error('文件内容为空');
 	}
+	if (bytes.byteLength > MAX_CACHE_ENTRY_BYTES) {
+		throw new Error('文件体积超过 16 MB 上限');
+	}
 	if (kind === KEY_PRON && !isValidPronMagic(bytes)) {
 		throw new Error('发音表格式无效（需要 NPR1 / nla-pron-v3.bin）');
 	}
-	if (kind !== KEY_MODEL && kind !== KEY_PRON) {
+	if (kind !== KEY_MODEL && kind !== 'pron') {
 		throw new Error(`未知资源类型: ${kind}`);
 	}
-	const targetKey = kind === KEY_MODEL ? getModelCacheKey(getOnnxModelVariant()) : kind;
+	const targetKey = kind === KEY_MODEL ? getModelCacheKey(getOnnxModelVariant()) : KEY_PRON;
 	await cachePut(targetKey, bytes);
+	writeSetting(`manual-${targetKey}`, '1');
 	await refreshLocalOnnxCacheStatus();
 	if (localOnnxEnabled() && (await cacheHas(getModelCacheKey(getOnnxModelVariant()))) && (await cacheHas(KEY_PRON))) {
-		await initLocalOnnxEngine();
+		await initLocalOnnxEngine({ allowDownload: false });
 	}
 	return getLocalOnnxStatus();
 };
 
-const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPaths, variant } = {}) => {
+const initLocalOnnxEngine = ({ forceDownload = false, allowDownload = true, verifySha256, fetchImpl, wasmPaths, variant } = {}) => {
 	if (initPromise) return initPromise;
 	const activeVariant = variant === 'fp32' ? 'fp32' : (variant === 'int8' ? 'int8' : getOnnxModelVariant());
 	const modelKey = getModelCacheKey(activeVariant);
 	const variantLabel = activeVariant === 'fp32' ? '标准版模型' : '轻量版模型';
+	const hasCustomModelUrl = Boolean(String(readSetting('onnx-model-url', '') || '').trim()) && !(variant && variant !== getOnnxModelVariant());
+	const hasCustomPronUrl = Boolean(String(readSetting('onnx-pron-url', '') || '').trim());
+	const isManualModel = !forceDownload && readSetting(`manual-${modelKey}`, '') === '1';
+	const isManualPron = !forceDownload && readSetting(`manual-${KEY_PRON}`, '') === '1';
+	const enforceModelHash = typeof verifySha256 === 'boolean' ? verifySha256 : (!fetchImpl && !hasCustomModelUrl);
+	const enforcePronHash = typeof verifySha256 === 'boolean' ? verifySha256 : (!fetchImpl && !hasCustomPronUrl);
 	initPromise = (async () => {
 		try {
-			emitStatus({ state: 'loading', warmupMs: null, workerError: '', variant: activeVariant, message: `正在准备${variantLabel}…` });
+			if (allowDownload) {
+				emitStatus({ state: 'loading', warmupMs: null, workerError: '', variant: activeVariant, message: `正在准备${variantLabel}…` });
+			}
 			const minModelBytes = fetchImpl ? 4 : 500 * 1024;
+			const expectedModelHash = enforceModelHash ? ASSET_SHA256[activeVariant] : '';
+			const expectedPronHash = enforcePronHash ? ASSET_SHA256.pron : '';
+			const cachedModelHash = isManualModel ? '' : expectedModelHash;
+			const cachedPronHash = isManualPron ? '' : expectedPronHash;
+
 			let modelBytes = forceDownload ? null : await cacheGet(modelKey);
-			if (modelBytes && !isValidOnnxModelBytes(modelBytes, { minBytes: minModelBytes })) {
+			if (modelBytes && (!isValidOnnxModelBytes(modelBytes, { minBytes: minModelBytes })
+				|| (cachedModelHash && (await sha256Hex(modelBytes)) !== cachedModelHash))) {
 				await cacheDelete(modelKey);
 				modelBytes = null;
 			}
@@ -740,10 +584,15 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 					getLocalModelFilenames(activeVariant),
 					(b) => isValidOnnxModelBytes(b, { minBytes: minModelBytes }),
 				);
-				if (localModel) {
+				if (localModel && (!expectedModelHash || (await sha256Hex(localModel.bytes)) === expectedModelHash)) {
 					modelBytes = localModel.bytes;
+					writeSetting(`manual-${modelKey}`, '');
 					await cachePut(modelKey, modelBytes);
 					emitStatus({ state: 'loading', variant: activeVariant, hasModel: true, message: `已找到本地${variantLabel}` });
+				} else if (!allowDownload) {
+					emitStatus({ state: 'idle', variant: activeVariant });
+					await refreshLocalOnnxCacheStatus();
+					return false;
 				} else {
 					const modelUrl = (variant && variant !== getOnnxModelVariant())
 						? getDefaultOnnxModelUrl(activeVariant)
@@ -754,46 +603,53 @@ const initLocalOnnxEngine = ({ forceDownload = false, fetchImpl, ortUrl, wasmPat
 					}
 					modelBytes = await downloadBinary(modelUrl, fetchImpl, {
 						label: variantLabel,
-						localFilename: activeVariant === 'fp32' ? 'nla-t-v3-fp32.onnx' : 'nla-t-v3-int8.onnx',
 						validate: (b) => isValidOnnxModelBytes(b, { minBytes: minModelBytes }),
+						expectedSha256: expectedModelHash,
 					});
+					writeSetting(`manual-${modelKey}`, '');
 					await cachePut(modelKey, modelBytes);
 				}
 			}
 			emitStatus({ variant: activeVariant, hasModel: true });
 
 			let pronBytes = forceDownload ? null : await cacheGet(KEY_PRON);
+			if (pronBytes && (!isValidPronMagic(pronBytes)
+				|| (cachedPronHash && (await sha256Hex(pronBytes)) !== cachedPronHash))) {
+				await cacheDelete(KEY_PRON);
+				pronBytes = null;
+			}
 			if (!pronBytes || !pronBytes.byteLength) {
 				const localPron = forceDownload ? null : await readLocalAssetFromBetterNcm(LOCAL_PRON_FILENAMES, isValidPronMagic);
-				if (localPron) {
+				if (localPron && (!expectedPronHash || (await sha256Hex(localPron.bytes)) === expectedPronHash)) {
 					pronBytes = localPron.bytes;
+					writeSetting(`manual-${KEY_PRON}`, '');
 					await cachePut(KEY_PRON, pronBytes);
 					emitStatus({ state: 'loading', variant: activeVariant, hasPron: true, message: '已找到本地发音词典' });
+				} else if (!allowDownload) {
+					emitStatus({ state: 'idle', variant: activeVariant });
+					await refreshLocalOnnxCacheStatus();
+					return false;
 				} else {
 					const pronUrl = getOnnxPronUrl();
 					pronBytes = await downloadBinary(pronUrl, fetchImpl, {
 						label: '发音词典',
-						localFilename: 'nla-pron-v3.bin',
 						validate: isValidPronMagic,
+						expectedSha256: expectedPronHash,
 					});
+					writeSetting(`manual-${KEY_PRON}`, '');
 					await cachePut(KEY_PRON, pronBytes);
 				}
 			}
-			emitStatus({ variant: activeVariant, hasPron: true, state: 'loading', message: '正在加载运行组件…' });
-
-			const ort = await loadOrtWeb({ ortUrl, wasmPaths, fetchImpl, forceDownload });
-			emitStatus({ variant: activeVariant, ortLoaded: true, state: 'loading', message: '正在启动对齐引擎…' });
-			// A pre-existing page runtime cannot be cloned into the worker.
-			const source = ortSources.get(ort) || { url: ortUrl || getOrtUrl() };
+			emitStatus({ variant: activeVariant, hasPron: true, ortLoaded: true, state: 'loading', message: '正在启动对齐引擎…' });
 			let worker;
 			for (let attempt = 1; attempt <= 2; attempt++) {
 				try {
-					worker = await startWorker(source, ort.env.wasm.wasmPaths, modelBytes, pronBytes, err => {
+					worker = await startWorker(wasmPaths, modelBytes, pronBytes, err => {
 						if (!activeWorker || activeWorker !== worker) return;
 						resetEngine();
 						emitStatus({ state: 'error', backend: 'none', workerHost: '', workerError: err.message,
 							message: 'Worker 已停止，已停用模型推理。可手动重试。' });
-					}, wasmBlobs.get(ort), () => {
+					}, () => {
 						emitStatus({ state: 'loading', message: `正在后台预热${variantLabel}…` });
 					});
 					break;
@@ -895,7 +751,7 @@ module.exports = {
 	getLocalOnnxStatus,
 	subscribeLocalOnnxStatus,
 	refreshLocalOnnxCacheStatus,
-	loadOrtWeb,
+	sha256Hex,
 	importLocalOnnxAsset,
 	initLocalOnnxEngine,
 	clearLocalOnnxCache,

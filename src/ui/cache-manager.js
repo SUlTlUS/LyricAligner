@@ -1,10 +1,19 @@
 'use strict';
 
 const {
+	TIMING_CACHE_LIMIT_OPTIONS,
+	LA_EVENTS,
+	writeSetting,
+	getTimingCacheLimit,
+	getPublicConfig,
+	emitLyricAlignerEvent,
+} = require('../config');
+const {
 	listCachedSongs,
 	deleteCachedSong,
 	clearCacheByCategory,
 	clearLegacyCache,
+	trimTimingCacheToLimit,
 } = require('../cache');
 
 const CATEGORY_TABS = [
@@ -246,8 +255,45 @@ const createCacheManagerCard = ({
 		onStatsChanged?.();
 	};
 
+	// Cache limit selector row
+	const limitRow = document.createElement('div');
+	limitRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;';
+	const limitLabel = document.createElement('span');
+	limitLabel.className = 'hfa-card-desc';
+	limitLabel.textContent = '缓存上限（超出自动淘汰最久未播放）';
+	const limitSelect = document.createElement('select');
+	limitSelect.className = 'hfa-input';
+	limitSelect.style.cssText = 'min-width:120px;flex-shrink:0;';
+	const currentLimit = getTimingCacheLimit();
+	const options = TIMING_CACHE_LIMIT_OPTIONS.includes(currentLimit)
+		? TIMING_CACHE_LIMIT_OPTIONS
+		: [...TIMING_CACHE_LIMIT_OPTIONS, currentLimit].sort((a, b) => a - b);
+	for (const val of options) {
+		const opt = document.createElement('option');
+		opt.value = String(val);
+		opt.textContent = val === 500 ? '500 首（默认）' : `${val} 首`;
+		limitSelect.appendChild(opt);
+	}
+	limitSelect.value = String(currentLimit);
+	limitSelect.addEventListener('change', () => {
+		const next = Number(limitSelect.value) || 500;
+		writeSetting('cache-limit', next);
+		const trimmed = trimTimingCacheToLimit(next);
+		emitLyricAlignerEvent(LA_EVENTS.CONFIG_CHANGED, {
+			key: 'timingCacheLimit',
+			value: next,
+			shouldReloadLyrics: false,
+			config: getPublicConfig(),
+		});
+		refresh();
+		onStatus?.(trimmed > 0
+			? `缓存上限已调整为 ${next} 首，已清理 ${trimmed} 首较旧缓存`
+			: `缓存上限已调整为 ${next} 首`);
+	});
+	limitRow.append(limitLabel, limitSelect);
+
 	refreshBtn.addEventListener('click', () => refresh());
-	card.append(head, tabBar, searchInput, listEl, memRow, actionRow);
+	card.append(head, tabBar, searchInput, listEl, limitRow, memRow, actionRow);
 	render();
 
 	return { card, refresh };

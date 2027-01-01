@@ -37,9 +37,14 @@ const {
 } = require('./cache');
 const {
 	INTERCEPT_BEST_TIMEOUT_MS,
+	getAmllCacheEntry,
 	fetchAmllTtmlLyrics,
 } = require('./sources/amll');
-const { getTrackMetaForFallback } = require('./sources/external-common');
+const {
+	getTrackMetaForFallback,
+	makeExternalCacheKey,
+	getExternalPlatformCacheEntry,
+} = require('./sources/external-common');
 const { fetchKugouKrcLyrics } = require('./sources/kugou');
 const { fetchQqQrcLyrics } = require('./sources/qq');
 const {

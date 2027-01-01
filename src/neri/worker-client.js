@@ -3,17 +3,27 @@
 // Inlined by scripts/bundle.cjs so BetterNCM only needs to load main.js.
 const workerCode = /* worker bundle */ null;
 
+const generateNonce = () => {
+	if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+		const buf = new Uint8Array(16);
+		crypto.getRandomValues(buf);
+		return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+	}
+	return Array.from({ length: 4 }, () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0')).join('');
+};
+
 // The orpheus document disallows blob workers. Mount only the plugin's static
-// assets on BetterNCM's loopback server and use a private channel to its host.
-const createHostedWorker = async script => {
+// assets on BetterNCM's loopback server and use a nonce-authenticated private channel.
+const createHostedWorker = async () => {
 	const base = await betterncm.fs.mountDir('plugins_runtime/lyric-aligner');
 	const url = new URL(String(base).replace(/\/$/, '') + '/worker-host.html');
 	if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname)) {
 		throw new Error('BetterNCM 未返回本机插件地址');
 	}
+	const nonce = generateNonce();
 	const frame = document.createElement('iframe');
 	frame.hidden = true;
-	frame.src = url.href;
+	frame.src = `${url.href}#${nonce}`;
 	const { port1, port2 } = new MessageChannel();
 	const terminate = () => {
 		port1.close();
@@ -36,7 +46,7 @@ const createHostedWorker = async script => {
 			frame.onerror = () => finish(new Error('无法打开本机 Worker 页面'));
 			frame.onload = () => {
 				try {
-					frame.contentWindow.postMessage({ script }, url.origin, [port2]);
+					frame.contentWindow.postMessage({ nonce }, url.origin, [port2]);
 				} catch (err) { finish(err); }
 			};
 			port1.onmessage = ({ data }) => finish(data.ready ? null : new Error(data.error));
@@ -49,17 +59,16 @@ const createHostedWorker = async script => {
 	}
 };
 
-const startWorker = async (source, wasmPaths, modelBytes, pronBytes, onFailure, wasmBlob, onWarmup) => {
+const startWorker = async (wasmPaths, modelBytes, pronBytes, onFailure, onWarmup) => {
 	if (!workerCode) throw new Error('插件缺少 Worker 脚本');
 	if (typeof Worker !== 'function') throw new Error('当前页面不支持 Web Worker');
-	const runtime = typeof source === 'string' ? source : `importScripts(${JSON.stringify(source.url)});`;
-	const script = new Blob([runtime, '\n;', workerCode], { type: 'text/javascript' });
 	let worker, terminate;
 	const hosted = typeof location !== 'undefined' && location.protocol === 'orpheus:'
 		&& typeof betterncm !== 'undefined' && betterncm?.fs?.mountDir;
 	if (hosted) {
-		({ port: worker, terminate } = await createHostedWorker(script));
+		({ port: worker, terminate } = await createHostedWorker());
 	} else {
+		const script = new Blob([workerCode], { type: 'text/javascript' });
 		const url = URL.createObjectURL(script);
 		try {
 			worker = new Worker(url, { name: 'LyricAligner' });
@@ -122,7 +131,7 @@ const startWorker = async (source, wasmPaths, modelBytes, pronBytes, onFailure, 
 
 	const timeout = setTimeout(() => dispose(new Error('Alignment worker startup timeout')), 30000);
 	try {
-		const { warmupMs } = await call('init', { wasmPaths, modelBytes, pronBytes, wasmBlob, onProgress: onWarmup });
+		const { warmupMs } = await call('init', { wasmPaths, modelBytes, pronBytes, onProgress: onWarmup });
 		initialized = true;
 		return { warmupMs, host: hosted ? 'localhost' : 'direct', call, dispose, isReady: () => !closed };
 	} catch (err) {

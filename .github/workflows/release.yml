@@ -133,7 +133,7 @@ jobs:
       - name: Build dist and package plugin
         run: |
           npm run build
-          for f in dist/main.js dist/manifest.json dist/preview.webp; do
+          for f in dist/main.js dist/manifest.json dist/preview.webp dist/worker-host.html dist/worker.js dist/vendor/ort.min.js dist/vendor/ort-wasm-simd.wasm; do
             test -f "$f" || { echo "Missing $f" >&2; exit 1; }
           done
           test -f "${{ steps.meta.outputs.asset_name }}" || { echo "Missing ${{ steps.meta.outputs.asset_name }}" >&2; exit 1; }

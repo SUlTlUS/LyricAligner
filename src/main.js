@@ -36,6 +36,7 @@ const {
 	clearLegacyCache,
 	clearCacheByCategory,
 	clearAllTimingStorage,
+	trimTimingCacheToLimit,
 	waitForTimingCacheReady,
 } = require('./cache');
 const {
@@ -86,6 +87,7 @@ const {
 	getLocalOnnxStatus,
 	subscribeLocalOnnxStatus,
 	refreshLocalOnnxCacheStatus,
+	sha256Hex,
 	importLocalOnnxAsset,
 	initLocalOnnxEngine,
 	clearLocalOnnxCache,
@@ -142,6 +144,7 @@ window.rnpLyricAlignerBridge = {
 	listCachedSongs,
 	deleteCachedSong,
 	clearCacheByCategory,
+	trimTimingCacheToLimit,
 	waitForTimingCacheReady,
 	neri: {
 		resampleTo16kMono,
@@ -153,6 +156,7 @@ window.rnpLyricAlignerBridge = {
 		getLocalOnnxStatus,
 		subscribeLocalOnnxStatus,
 		refreshLocalOnnxCacheStatus,
+		sha256Hex,
 		importLocalOnnxAsset,
 		initLocalOnnxEngine,
 		clearLocalOnnxCache,
@@ -187,7 +191,7 @@ if (typeof document !== 'undefined' && document.body && typeof window.setTimeout
 }
 if (localOnnxEnabled() && typeof window?.setTimeout === 'function') {
 	window.setTimeout(() => {
-		initLocalOnnxEngine().catch(() => {});
+		initLocalOnnxEngine({ allowDownload: false }).catch(() => {});
 	}, 1000);
 }
 

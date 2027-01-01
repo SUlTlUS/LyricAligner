@@ -3,23 +3,21 @@
 <title>LyricAligner Worker</title>
 <script>
 'use strict';
+const expectedNonce = location.hash ? location.hash.slice(1) : '';
 window.addEventListener('message', function connect(event) {
 	if (event.source !== parent || event.origin !== 'orpheus://orpheus' || !event.ports[0]) return;
+	if (!expectedNonce || !event.data || event.data.nonce !== expectedNonce) return;
 	window.removeEventListener('message', connect);
 	const port = event.ports[0];
-	let url;
 	try {
-		url = URL.createObjectURL(event.data.script);
-		const worker = new Worker(url, { name: 'LyricAligner' });
-		worker.onerror = event => port.postMessage({ fatal: event.message || 'Worker script failed' });
+		const worker = new Worker('./worker.js', { name: 'LyricAligner' });
+		worker.onerror = ev => port.postMessage({ fatal: ev.message || 'Worker script failed' });
 		worker.onmessageerror = () => port.postMessage({ fatal: 'Invalid worker response' });
-		worker.onmessage = event => port.postMessage(event.data, event.data.transfer || []);
-		port.onmessage = event => worker.postMessage(event.data, event.data.transfer || []);
+		worker.onmessage = ev => port.postMessage(ev.data, ev.data.transfer || []);
+		port.onmessage = ev => worker.postMessage(ev.data, ev.data.transfer || []);
 		port.postMessage({ ready: true });
 	} catch (err) {
 		port.postMessage({ error: err.message });
-	} finally {
-		if (url) URL.revokeObjectURL(url);
 	}
 });
 </script>

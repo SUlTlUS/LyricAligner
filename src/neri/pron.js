@@ -67,29 +67,47 @@ const parsePronBin = (buffer) => {
 	let pos = 4;
 
 	const readU32 = () => {
+		if (pos + 4 > bytes.length) {
+			throw new Error('NPR1 buffer truncated (u32)');
+		}
 		const v = view.getUint32(pos, true);
 		pos += 4;
 		return v;
 	};
 	const readBlob = () => {
 		const len = readU32();
+		if (len > bytes.length - pos) {
+			throw new Error('NPR1 buffer truncated (blob)');
+		}
 		const start = pos;
 		pos += len;
 		return { start, len };
 	};
+	const checkCount = (name, value, max) => {
+		if (value > max) {
+			throw new Error(`NPR1 invalid ${name} count: ${value}`);
+		}
+		return value;
+	};
 
 	// --- Chinese section ---
-	const numSyl = readU32();
+	const numSyl = checkCount('syllable', readU32(), 100000);
 	const sylBlob = readBlob();
 	const sylTable = new Array(numSyl);
 	let sp = sylBlob.start;
+	const sylEnd = sylBlob.start + sylBlob.len;
 	for (let i = 0; i < numSyl; i += 1) {
+		if (sp >= sylEnd) throw new Error('NPR1 syllable table truncated');
 		const slen = bytes[sp++];
+		if (sp + slen > sylEnd) throw new Error('NPR1 syllable entry truncated');
 		const ids = new Uint8Array(slen);
 		for (let j = 0; j < slen; j += 1) ids[j] = bytes[sp++];
 		sylTable[i] = ids;
 	}
 	const hanCount = 0xA000 - 0x3400;
+	if (pos + hanCount * 2 > bytes.length) {
+		throw new Error('NPR1 han table truncated');
+	}
 	const hanTable = new Uint16Array(hanCount);
 	for (let i = 0; i < hanCount; i += 1) {
 		hanTable[i] = view.getUint16(pos + i * 2, true);
@@ -97,32 +115,44 @@ const parsePronBin = (buffer) => {
 	pos += hanCount * 2;
 
 	// --- English section ---
-	const numEnWords = readU32();
+	const numEnWords = checkCount('English word', readU32(), 500000);
 	const enWordLens = readBlob();
 	const enWordsBlob = readBlob();
 	const enPhoneLens = readBlob();
 	const enPhonesBlob = readBlob();
+	if (enWordLens.len < numEnWords || enPhoneLens.len < numEnWords) {
+		throw new Error('NPR1 English length table truncated');
+	}
 
 	const enWordOffs = new Uint32Array(numEnWords);
 	const enPhoneOffs = new Uint32Array(numEnWords);
 	let wOff = enWordsBlob.start;
 	let pOff = enPhonesBlob.start;
+	const wEnd = enWordsBlob.start + enWordsBlob.len;
+	const pEnd = enPhonesBlob.start + enPhonesBlob.len;
 	for (let i = 0; i < numEnWords; i += 1) {
 		enWordOffs[i] = wOff;
 		enPhoneOffs[i] = pOff;
 		wOff += bytes[enWordLens.start + i];
 		pOff += bytes[enPhoneLens.start + i];
+		if (wOff > wEnd || pOff > pEnd) {
+			throw new Error('NPR1 English table out of bounds');
+		}
 	}
 
-	const numSpell = readU32();
+	const numSpell = checkCount('spell rule', readU32(), 100000);
 	const spellBlob = readBlob();
 	const spellRules = new Array(numSpell);
 	let rp = spellBlob.start;
+	const spellEnd = spellBlob.start + spellBlob.len;
 	for (let i = 0; i < numSpell; i += 1) {
+		if (rp >= spellEnd) throw new Error('NPR1 spell rule table truncated');
 		const klen = bytes[rp++];
+		if (rp + klen >= spellEnd) throw new Error('NPR1 spell rule key truncated');
 		const key = readAscii(bytes, rp, klen);
 		rp += klen;
 		const vlen = bytes[rp++];
+		if (rp + vlen > spellEnd) throw new Error('NPR1 spell rule value truncated');
 		const val = Array.from(bytes.subarray(rp, rp + vlen));
 		rp += vlen;
 		spellRules[i] = [key, val];
@@ -132,8 +162,11 @@ const parsePronBin = (buffer) => {
 	const kanaBlob = readBlob();
 	const kanaTable = new Array(96);
 	let kp = kanaBlob.start;
+	const kanaEnd = kanaBlob.start + kanaBlob.len;
 	for (let i = 0; i < 96; i += 1) {
+		if (kp >= kanaEnd) throw new Error('NPR1 kana table truncated');
 		const klen = bytes[kp++];
+		if (kp + klen > kanaEnd) throw new Error('NPR1 kana entry truncated');
 		kanaTable[i] = Array.from(bytes.subarray(kp, kp + klen));
 		kp += klen;
 	}
@@ -146,7 +179,7 @@ const parsePronBin = (buffer) => {
 	// --- Japanese Kanji reading table (optional trailing section) ---
 	const jaKanjiMap = new Map();
 	if (pos + 4 <= bytes.length) {
-		const numJa = readU32();
+		const numJa = checkCount('Japanese kanji', readU32(), 500000);
 		if (numJa > 0 && pos + 4 <= bytes.length) {
 			const jaLenBlob = readBlob();
 			const jaKeyBlob = readBlob();
@@ -154,15 +187,24 @@ const parsePronBin = (buffer) => {
 			const jaReadLenBlob = readBlob();
 			const jaReadBlob = readBlob();
 			const jaWeightBlob = readBlob();
+			if (jaLenBlob.len < numJa || jaReadLenBlob.len < numJa || jaWeightBlob.len < numJa) {
+				throw new Error('NPR1 Japanese length/weight table truncated');
+			}
 
 			let kPos = jaKeyBlob.start;
 			let fPos = jaFollowBlob.start;
 			let rPos = jaReadBlob.start;
+			const kEnd = jaKeyBlob.start + jaKeyBlob.len;
+			const fEnd = jaFollowBlob.start + jaFollowBlob.len;
+			const rEnd = jaReadBlob.start + jaReadBlob.len;
 			for (let i = 0; i < numJa; i += 1) {
 				const lb = bytes[jaLenBlob.start + i];
 				const kLen = lb >> 4;
 				const fLen = lb & 0x0f;
 				const rLen = bytes[jaReadLenBlob.start + i];
+				if (kPos + kLen * 2 > kEnd || fPos + fLen > fEnd || rPos + rLen > rEnd) {
+					throw new Error('NPR1 Japanese entry out of bounds');
+				}
 				const kanji = readUtf16Le(bytes, kPos, kLen);
 				kPos += kLen * 2;
 				const follow = decodeLow8Kana(bytes, fPos, fLen);

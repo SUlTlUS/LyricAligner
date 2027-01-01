@@ -468,6 +468,7 @@ module.exports = {
 	XML_ENTITY_MAP,
 	formatLrcTimestamp,
 	amllTtmlCache,
+	getAmllCacheEntry,
 	parseTtmlToYrcPayload,
 	fetchAmllTtmlLyrics,
 };

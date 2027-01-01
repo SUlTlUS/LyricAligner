@@ -1,5 +1,40 @@
 [
   {
+    "version": "1.0.1",
+    "changes": [
+      [
+        "add",
+        "内置 onnxruntime-web@1.17.3（ort.min.js 与 ort-wasm-simd.wasm），彻底移除远程 JS/WASM 下载、new Function 与 cmd/curl 兜底",
+        true
+      ],
+      [
+        "add",
+        "模型与发音词典锁定不可变 commit SHA 并内置 SHA-256 校验，取消启动时自动下载（改为点击「下载 / 加载」后下载）",
+        true
+      ],
+      [
+        "add",
+        "设置页新增「启用 AMLL 歌词库」与「启用跨平台歌词检索（QQ / 酷狗）」开关，首次引导与文档显式披露外发字段与隐私说明",
+        true
+      ],
+      [
+        "fix",
+        "修复 XHR 歌词拦截分支遗漏导入导致的注入回归问题",
+        true
+      ],
+      [
+        "optimize",
+        "worker-host.html 增加 nonce 握手并固定加载本地 ./worker.js；parsePronBin 增加边界校验；ONNX IndexedDB 缓存增加版本化键",
+        false
+      ],
+      [
+        "optimize",
+        "移除遍历 C:\\Users 扫描缓存目录逻辑，并修正 README 关于 .uc 缓存读取的说明",
+        false
+      ]
+    ]
+  },
+  {
     "version": "1.0.0",
     "changes": [
       [

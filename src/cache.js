@@ -8,6 +8,7 @@ const {
 	timingPrefix,
 	LA_EVENTS,
 	songYrcCache,
+	getTimingCacheLimit,
 	emitLyricAlignerEvent,
 } = require('./config');
 
@@ -214,6 +215,44 @@ const timingKey = (songId, fingerprint) => {
 	return timingPrefix + songId + '-' + (h >>> 0);
 };
 
+const trimTimingCacheToLimit = (limit = getTimingCacheLimit(), excludeKey = '') => {
+	const cap = Math.max(1, Math.floor(Number(limit) || 500));
+	let removed = 0;
+	const useIdb = idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function');
+	if (useIdb) {
+		if (idbTimingMirror.size <= cap) return 0;
+		const ranked = [];
+		for (const [ek, raw] of idbTimingMirror.entries()) {
+			if (ek === excludeKey) continue;
+			let ts = 0;
+			try { ts = Number(JSON.parse(raw)?.updatedAt) || 0; } catch (_) {}
+			ranked.push([ek, ts]);
+		}
+		ranked.sort((a, b) => a[1] - b[1]);
+		while (idbTimingMirror.size > cap && ranked.length > 0) {
+			const [evictKey] = ranked.shift();
+			removeTimingKeyEverywhere(evictKey);
+			removed += 1;
+		}
+	} else {
+		const lsCap = Math.min(cap, MAX_SONG_YRC_CACHE);
+		const keys = Object.keys(localStorage).filter((k) => k.startsWith(timingPrefix) && k !== excludeKey);
+		const ranked = keys.map((ek) => {
+			let ts = 0;
+			try { ts = Number(JSON.parse(localStorage.getItem(ek))?.updatedAt) || 0; } catch (_) {}
+			return [ek, ts];
+		});
+		ranked.sort((a, b) => a[1] - b[1]);
+		const targetCount = excludeKey ? Math.max(0, lsCap - 1) : lsCap;
+		while (ranked.length > targetCount) {
+			const [evictKey] = ranked.shift();
+			try { localStorage.removeItem(evictKey); } catch (_) {}
+			removed += 1;
+		}
+	}
+	return removed;
+};
+
 const saveTimings = (key, aligned, legacyKeys = [], meta = null) => {
 	try {
 		const envelope = {
@@ -234,27 +273,14 @@ const saveTimings = (key, aligned, legacyKeys = [], meta = null) => {
 		}
 		const serialized = JSON.stringify(envelope);
 		const useIdb = idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function');
+		const limit = getTimingCacheLimit();
 		if (useIdb) {
 			idbTimingMirror.set(key, serialized);
 			idbTimingPut(key, serialized);
 			try { localStorage.removeItem(key); } catch (_) {}
-			if (idbTimingMirror.size > MAX_PERSISTED_TIMING_CACHE) {
-				const ranked = [];
-				for (const [ek, raw] of idbTimingMirror.entries()) {
-					if (ek === key) continue;
-					let ts = 0;
-					try { ts = Number(JSON.parse(raw)?.updatedAt) || 0; } catch (_) {}
-					ranked.push([ek, ts]);
-				}
-				ranked.sort((a, b) => a[1] - b[1]);
-				while (idbTimingMirror.size > MAX_PERSISTED_TIMING_CACHE && ranked.length > 0) {
-					const [evictKey] = ranked.shift();
-					removeTimingKeyEverywhere(evictKey);
-				}
-			}
+			trimTimingCacheToLimit(limit, key);
 		} else {
-			const keys = Object.keys(localStorage).filter(k => k.startsWith(timingPrefix) && k !== key);
-			while (keys.length >= MAX_SONG_YRC_CACHE) localStorage.removeItem(keys.shift());
+			trimTimingCacheToLimit(limit, key);
 			localStorage.setItem(key, serialized);
 		}
 		for (const oldKey of legacyKeys) {
@@ -277,10 +303,30 @@ const parseTimingEntries = (raw) => {
 	return null;
 };
 
+const touchTimingEntry = (key, raw) => {
+	try {
+		const obj = JSON.parse(raw);
+		if (!obj || typeof obj !== 'object' || !Array.isArray(obj.entries) || obj.version !== TIMING_CACHE_VERSION) return;
+		const now = Date.now();
+		if (Number(obj.updatedAt) === now) return;
+		obj.updatedAt = now;
+		const serialized = JSON.stringify(obj);
+		const useIdb = idbEnabled || (typeof indexedDB !== 'undefined' && typeof indexedDB?.open === 'function');
+		if (useIdb) {
+			idbTimingMirror.set(key, serialized);
+			idbTimingPut(key, serialized);
+		} else {
+			localStorage.setItem(key, serialized);
+		}
+	} catch (_) { /* ignore storage errors on LRU touch */ }
+};
+
 const loadTimings = (key) => {
 	try {
-		const parsed = parseTimingEntries(getTimingRaw(key));
+		const raw = getTimingRaw(key);
+		const parsed = parseTimingEntries(raw);
 		if (!parsed || parsed.version !== TIMING_CACHE_VERSION) return new Map();
+		if (parsed.entries.length > 0) touchTimingEntry(key, raw);
 		return new Map(parsed.entries);
 	} catch (_) {
 		return new Map();
@@ -356,8 +402,10 @@ const loadCurrentVersionTimingsByTime = (songId, excludeKey, jobs) => {
 		}
 		for (const k of keys) {
 			try {
-				const parsed = parseTimingEntries(allEntries.get(k));
+				const raw = allEntries.get(k);
+				const parsed = parseTimingEntries(raw);
 				if (!parsed || parsed.version !== TIMING_CACHE_VERSION) continue;
+				let hit = false;
 				for (const pair of parsed.entries) {
 					if (!Array.isArray(pair) || pair.length < 2) continue;
 					const row = pair[1];
@@ -373,8 +421,12 @@ const loadCurrentVersionTimingsByTime = (songId, excludeKey, jobs) => {
 							bestJob = job;
 						}
 					}
-					if (bestJob) matched.set(bestJob.idx, row);
+					if (bestJob) {
+						matched.set(bestJob.idx, row);
+						hit = true;
+					}
 				}
+				if (hit) touchTimingEntry(k, raw);
 			} catch (_) { /* ignore damaged entry */ }
 		}
 	} catch (_) { /* ignore storage enumeration errors */ }
@@ -545,5 +597,6 @@ module.exports = {
 	clearLegacyCache,
 	clearCacheByCategory,
 	clearAllTimingStorage,
+	trimTimingCacheToLimit,
 	waitForTimingCacheReady,
 };

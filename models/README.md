@@ -20,3 +20,5 @@
 ## Usage
 
 For in-process BetterNCM alignment, place `nla-t-v3-int8.onnx` (recommended for size and speed) together with `nla-pron-v3.bin` and `onnxruntime-web` runtime files into BetterNCM's `LyricAligner-models/` directory, or import `nla-t-v3-int8.onnx` directly from the plugin settings panel.
+
+> **Redistribution Note**: These ONNX weights are **NonCommercial only** (CC BY-NC-SA 4.0). `nla-pron-v3.bin` is not included in this repository; anyone bundling or redistributing `nla-pron-v3.bin` alongside these models must also include upstream [`nla-NOTICE.txt`](https://github.com/cwuom/NeriPlayer/releases/download/lyric-alignment-v3/nla-NOTICE.txt) (SHA-256: `40e0a08363b68a79d689d2f4a877c320c5c748049e05de54b23573cdf55e5eab`).

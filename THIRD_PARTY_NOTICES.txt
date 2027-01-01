@@ -2,13 +2,18 @@ THIRD-PARTY NOTICES
 ===================
 
 LyricAligner source code is licensed under the MIT License (see LICENSE).
-This distribution does NOT bundle any native binaries. Pretrained model
-weights under models/ are licensed separately under CC BY-NC-SA 4.0 (see below).
+This distribution does NOT bundle any native OS executables or DLLs; it bundles
+MIT-licensed onnxruntime-web@1.17.3 JS/WASM runtime assets under dist/vendor/.
+Pretrained model weights under models/ are licensed separately under
+CC BY-NC-SA 4.0 (see below).
 
-1. Runtime & Optional Client-Side Dependencies (loaded externally, not bundled)
-------------------------------------------------------------------------------
-- Microsoft ONNX Runtime Web (onnxruntime-web) — MIT License
+1. Bundled Client-Side Runtime Dependencies
+-------------------------------------------
+- Microsoft ONNX Runtime Web (onnxruntime-web@1.17.3) — MIT License
   https://github.com/microsoft/onnxruntime
+  Bundled in dist/vendor/ so no remote JS/WASM is downloaded or executed:
+  - vendor/ort.min.js (542,655 bytes, SHA-256: 88490A46FFCBDB497D7C11402F6B6D39A97F00185F641F0D0A946556CE931752)
+  - vendor/ort-wasm-simd.wasm (10,551,547 bytes, SHA-256: 6783FCD6647CE1B426A527C31412A9C40894552FAA609E9C931B3239A3438071)
 
 2. Online Lyric Sources & Community Projects
 --------------------------------------------
@@ -20,14 +25,35 @@ weights under models/ are licensed separately under CC BY-NC-SA 4.0 (see below).
 -----------------------------------------------------------
 - cwuom/neri-lyric-alignment
   https://github.com/cwuom/neri-lyric-alignment
-  The in-process engine under src/neri/ is an independent clean-room MIT
-  implementation (mel spectrogram, NPR1 reader, CTC Viterbi aligner).
+  Clean-room MIT basis:
+  Upstream source code is licensed under GPL-3.0; LyricAligner does NOT copy,
+  port, or derive from upstream GPL-3.0 code. The in-process engine under
+  src/neri/ is an independent clean-room MIT implementation written solely from
+  public DSP algorithms (16 kHz resampling, 512-pt FFT, 80-band HTK Log-Mel),
+  standard CTC Viterbi forced-alignment math, and the NPR1 binary layout spec.
+
+  Separately licensed model weights (Non-Commercial restriction):
   The converted model weights under models/ (nla-t-v3-int8.onnx and
-  nla-t-v3-fp32.onnx) are NOT covered by the MIT License; they are
-  redistributed separately under Creative Commons Attribution-NonCommercial-
-  ShareAlike 4.0 International (CC BY-NC-SA 4.0) — see models/README.md.
-  Pronunciation tables (e.g., nla-pron-v3.bin) are NOT included in this
-  repository and are downloaded/imported separately.
+  nla-t-v3-fp32.onnx, converted from upstream nla-t-v3.pte) are NOT covered by
+  the repository's MIT License. They are redistributed separately under
+  Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+  (CC BY-NC-SA 4.0):
+  - Attribution required (credit cwuom/neri-lyric-alignment and note changes).
+  - NonCommercial ONLY (cannot be used in commercial products or paid services).
+  - ShareAlike (derivatives/redistributions must keep CC BY-NC-SA 4.0).
+  See models/README.md for exact file sizes and SHA-256 digests.
+
+  Pronunciation table (nla-pron-v3.bin) & upstream nla-NOTICE.txt:
+  Pronunciation tables are NOT bundled in this repository or in the .plugin
+  package. They are downloaded only upon explicit user action (or imported
+  manually) from the upstream release with SHA-256 verification:
+  - nla-pron-v3.bin (3,989,904 bytes)
+    URL: https://github.com/cwuom/NeriPlayer/releases/download/lyric-alignment-v3/nla-pron-v3.bin
+    SHA-256: 4dc5fb94d7d2d56cf6fe17abac1a05d048e936a04ee8e3ca57706a7baae10c56
+  - Upstream notice required for redistribution:
+    Anyone bundling or redistributing nla-pron-v3.bin MUST include nla-NOTICE.txt:
+    URL: https://github.com/cwuom/NeriPlayer/releases/download/lyric-alignment-v3/nla-NOTICE.txt
+    SHA-256: 40e0a08363b68a79d689d2f4a877c320c5c748049e05de54b23573cdf55e5eab
 - SUlTlUS/pte-to-onnx
   https://github.com/SUlTlUS/pte-to-onnx
   Standalone helper tool for converting .pte models to .onnx format.

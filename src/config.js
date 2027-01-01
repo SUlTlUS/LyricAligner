@@ -1,14 +1,12 @@
 'use strict';
 
 const STORAGE_PREFIX = 'hubertfa-lyrics-';
-const DEFAULT_ORT_URL = 'https://cdn.jsdmirror.com/npm/onnxruntime-web@1.17.3/dist/ort.min.js';
-const DEFAULT_ORT_WASM_PATHS = 'https://cdn.jsdmirror.com/npm/onnxruntime-web@1.17.3/dist/';
-const ORT_CDN_BASES = [
-	'https://cdn.jsdmirror.com/npm/onnxruntime-web@1.17.3/dist/',
-	'https://registry.npmmirror.com/onnxruntime-web/1.17.3/files/dist/',
-	'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/',
-	'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/',
-];
+const MODEL_COMMIT_SHA = 'f59edd8589c2c285208101f8d376ac7b3ec2b654';
+const ASSET_SHA256 = Object.freeze({
+	int8: '45ed7a6b759defb6a9ade3f361ea6abd82b4aa1c283aee58aa46890163d0b04d',
+	fp32: '2c60dd79c93581600b33bbc6684d9ca32e87824773bf1dcdc160b670fc523663',
+	pron: '4dc5fb94d7d2d56cf6fe17abac1a05d048e936a04ee8e3ca57706a7baae10c56',
+});
 const GITHUB_CHINA_MIRRORS = [
 	'https://gh-proxy.org/',
 	'https://gh-proxy.com/',
@@ -34,13 +32,17 @@ const buildMirrorDownloadUrls = (rawUrl) => {
 	return [url];
 };
 const DEFAULT_ONNX_MODEL_URLS = Object.freeze({
-	int8: 'https://raw.githubusercontent.com/SUlTlUS/LyricAligner/main/models/nla-t-v3-int8.onnx',
-	fp32: 'https://raw.githubusercontent.com/SUlTlUS/LyricAligner/main/models/nla-t-v3-fp32.onnx',
+	int8: `https://raw.githubusercontent.com/SUlTlUS/LyricAligner/${MODEL_COMMIT_SHA}/models/nla-t-v3-int8.onnx`,
+	fp32: `https://raw.githubusercontent.com/SUlTlUS/LyricAligner/${MODEL_COMMIT_SHA}/models/nla-t-v3-fp32.onnx`,
 });
 const DEFAULT_ONNX_PRON_URL = 'https://github.com/cwuom/NeriPlayer/releases/download/lyric-alignment-v3/nla-pron-v3.bin';
 const AUDIO_EXT_PATTERN = /\.(?:flac|mp3|wav|m4a|aac|ogg|opus|wma)$/i;
 const CJK_CHAR_PATTERN = /[\u3400-\u9fff]/g;
 const MAX_SONG_YRC_CACHE = 32;
+const DEFAULT_TIMING_CACHE_LIMIT = 500;
+const MIN_TIMING_CACHE_LIMIT = 50;
+const MAX_TIMING_CACHE_LIMIT = 10000;
+const TIMING_CACHE_LIMIT_OPTIONS = Object.freeze([200, 500, 1000, 2000, 5000]);
 const MIN_LINE_LENGTH_MS = 300;
 const MAX_LINE_LENGTH_MS = 35000;
 const EMIT_EVERY_N_LINES = 4;
@@ -115,7 +117,7 @@ const setSongYrcCache = (key, yrc) => {
 	}
 };
 
-const PLUGIN_VERSION = '1.0.0';
+const PLUGIN_VERSION = '1.0.1';
 const API_VERSION = 1;
 const TIMING_CACHE_VERSION = 'v5';
 const timingPrefix = STORAGE_PREFIX + 'timing-' + TIMING_CACHE_VERSION + '-';
@@ -133,6 +135,11 @@ const autoBestLyricsEnabled = () => readSetting('auto-best-lyrics', 'true') !== 
 const enSyllablesEnabled = () => true;
 const localOnnxEnabled = () => readSetting('local-onnx-enabled', 'true') !== 'false';
 const cacheAlignEnabled = () => readSetting('cache-align-enabled', 'true') !== 'false';
+const getTimingCacheLimit = () => {
+	const n = Math.floor(Number(readSetting('cache-limit', String(DEFAULT_TIMING_CACHE_LIMIT))));
+	if (!Number.isFinite(n)) return DEFAULT_TIMING_CACHE_LIMIT;
+	return Math.max(MIN_TIMING_CACHE_LIMIT, Math.min(MAX_TIMING_CACHE_LIMIT, n));
+};
 const getOnnxModelVariant = () => (
 	String(readSetting('onnx-model-variant', 'int8') || '').trim().toLowerCase() === 'fp32' ? 'fp32' : 'int8'
 );
@@ -141,7 +148,6 @@ const getDefaultOnnxModelUrl = (variant = getOnnxModelVariant()) => (
 );
 const getOnnxModelUrl = () => String(readSetting('onnx-model-url', '') || '').trim() || getDefaultOnnxModelUrl();
 const getOnnxPronUrl = () => String(readSetting('onnx-pron-url', DEFAULT_ONNX_PRON_URL) || '').trim() || DEFAULT_ONNX_PRON_URL;
-const getOrtUrl = () => String(readSetting('onnx-ort-url', DEFAULT_ORT_URL) || '').trim() || DEFAULT_ORT_URL;
 const LA_EVENTS = Object.freeze({
 	READY: 'lyricaligner:ready',
 	CONFIG_CHANGED: 'lyricaligner:config-changed',
@@ -160,6 +166,7 @@ const getPublicConfig = () => ({
 	localOnnxEnabled: localOnnxEnabled(),
 	cacheAlignEnabled: cacheAlignEnabled(),
 	localOnnxVariant: getOnnxModelVariant(),
+	timingCacheLimit: getTimingCacheLimit(),
 });
 const emitLyricAlignerEvent = (name, detail = {}) => {
 	const payload = {
@@ -258,9 +265,8 @@ const openExternalUrl = (url) => {
 
 module.exports = {
 	STORAGE_PREFIX,
-	DEFAULT_ORT_URL,
-	DEFAULT_ORT_WASM_PATHS,
-	ORT_CDN_BASES,
+	MODEL_COMMIT_SHA,
+	ASSET_SHA256,
 	GITHUB_CHINA_MIRRORS,
 	buildMirrorDownloadUrls,
 	DEFAULT_ONNX_MODEL_URLS,
@@ -268,6 +274,10 @@ module.exports = {
 	AUDIO_EXT_PATTERN,
 	CJK_CHAR_PATTERN,
 	MAX_SONG_YRC_CACHE,
+	DEFAULT_TIMING_CACHE_LIMIT,
+	MIN_TIMING_CACHE_LIMIT,
+	MAX_TIMING_CACHE_LIMIT,
+	TIMING_CACHE_LIMIT_OPTIONS,
 	MIN_LINE_LENGTH_MS,
 	MAX_LINE_LENGTH_MS,
 	EMIT_EVERY_N_LINES,
@@ -299,11 +309,11 @@ module.exports = {
 	enSyllablesEnabled,
 	localOnnxEnabled,
 	cacheAlignEnabled,
+	getTimingCacheLimit,
 	getOnnxModelVariant,
 	getDefaultOnnxModelUrl,
 	getOnnxModelUrl,
 	getOnnxPronUrl,
-	getOrtUrl,
 	getPublicConfig,
 	emitLyricAlignerEvent,
 	getBestMatchPriority,

@@ -74,8 +74,8 @@ const showWelcomeModal = (force = false) => {
 	const steps = document.createElement('div');
 	steps.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
 	steps.append(
-		makeStep(1, '自动匹配多个歌词源', '播歌时会自动从网易云、AMLL 歌词库、QQ 音乐和酷狗音乐寻找逐字歌词；找不到时，使用端侧模型生成。'),
-		makeStep(2, '端侧模型生成', '使用端侧模型生成前，请先在插件中下载模型权重和字典。所有已生成的歌词都可在设置页分类管理。'),
+		makeStep(1, '自动匹配多个歌词源（默认开启，可随时关闭）', '播歌时会并发检索网易云、AMLL 歌词库（仅发数字歌曲 ID）、QQ 音乐（歌名 + 第一艺人）和酷狗音乐（歌名 + 第一艺人 + 时长 ms）；不含账号凭据或音频。如需关闭，可在设置页左栏切换。'),
+		makeStep(2, '端侧模型生成（按需手动下载）', '已内置 ONNX Runtime Web 运行时，不会在启动时自动联网下载模型。需要时请在设置页点击「下载 / 加载」获取模型（INT8 约 2.3 MB / FP32 约 7.5 MB）与发音词典（约 4.0 MB），默认源强制校验 SHA-256。所有已生成的歌词（最多 500 首，含歌词文本与歌名/艺人）仅保存在本地 IndexedDB，可在设置页分类管理。'),
 	);
 
 	const weightHint = document.createElement('div');
